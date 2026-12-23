@@ -12,11 +12,21 @@ crossbeam-channel = { version = "0.5", default-features = false, features = ["st
 player-core.workspace = true
 ringbuf = { version = "0.6", default-features = false, features = ["std"] }
 symphonia = { version = "0.6", default-features = false, features = [
-    "flac", "mp3", "id3v1", "id3v2", "opt-simd",
+    "flac",
+    "mp3",
+    "wav",
+    "pcm",
+    "ogg",
+    "vorbis",
+    "isomp4",
+    "aac",
+    "alac",
+    "id3v1",
+    "id3v2",
+    "opt-simd",
 ] }
 thiserror.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"
-symphonia = { version = "0.6", default-features = false, features = ["pcm", "wav"] }
 tempfile = "3"

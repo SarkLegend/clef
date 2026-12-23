@@ -1,6 +1,6 @@
 # Clef
 
-This native Rust desktop player browses local folders directly. It needs no database, webview, JavaScript, WebAssembly, or project-local MCP server. The target formats are `.flac`, `.mp3`, `.wav`, `.ogg`, `.m4a`, and `.opus`. An extension identifies a candidate file. The decoder must still check its container and codec.
+This native Rust desktop player browses local folders directly. It needs no database, webview, JavaScript, WebAssembly, or project-local MCP server. The folder scanner lists `.flac`, `.mp3`, `.wav`, `.ogg`, `.m4a`, and `.opus`. Playback supports `.flac`, `.mp3`, `.wav`, `.ogg`, and `.m4a`; `.opus` remains browsable with an unsupported-playback notice. An extension identifies a candidate file, and the decoder checks that the probed container format matches it.
 
 ## Crates and interfaces
 
@@ -21,23 +21,23 @@ Use owned `PathBuf` values for local paths and `Duration` for positions and leng
 | `PlaybackState` | `Stopped`, `Playing` or `Paused`. |
 | `PlaybackSnapshot` | Current state, optional track path, position, optional duration and volume. |
 | `PersistedState` | Last root folder, selected folder, track, position, volume, shuffle setting, repeat mode, and `eq` (`EqSettings`, defaulted on load for older files). Startup does not imply autoplay. |
-| `AudioCommand` | `Play(path)`, `Pause`, `Resume`, `Stop`, `Seek(position)`, `SetVolume(gain)` and `PreloadNext(path)`. Seeking uses an absolute position. |
+| `AudioCommand` | `Play(path)`, `Pause`, `Resume`, `Stop`, `Seek(position)`, `SetVolume(gain)`, `PreloadNext(path)`, `CancelPreload`, and `Reconnect`. Seeking uses an absolute position. |
 | `AudioEvent` | `Snapshot` reports playback state, `TrackChanged` identifies the new track, `EndOfTrack` reports a finish without a successor, and `Error` carries an `AudioError`. |
 
 ## Playback
 
-1. The decoder thread receives commands over a bounded `crossbeam-channel`. It probes and decodes with `symphonia`, converts to the device sample rate, and writes interleaved stereo `f32` samples to a preallocated `ringbuf` SPSC buffer.
-2. The `cpal` output callback consumes samples, runs a lock-free stack-allocated 10-band stereo RBJ peaking biquad equalizer (ISO 31 Hz to 16 kHz, preamp, bypass, and soft-clipping limiter updated via `AtomicU32` and a generation counter), applies gain stored as `f32` bits in an `AtomicU32`, and fills any underrun with silence. It must never allocate, lock, panic, log, access channels, or perform I/O.
+1. The decoder thread receives commands over a bounded `crossbeam-channel`. It probes and decodes `.flac`, `.mp3`, `.wav`, `.ogg` (Vorbis), and `.m4a` (AAC-LC, ALAC) with `symphonia`, converts to the device sample rate, and writes interleaved stereo `f32` samples to a preallocated `ringbuf` SPSC buffer.
+2. The `cpal` output callback consumes samples, runs a lock-free stack-allocated 10-band stereo RBJ peaking biquad equalizer (ISO 31 Hz to 16 kHz, preamp, bit-exact settled bypass, and soft-clipping limiter updated via `AtomicU32` and a generation counter), applies gain stored as `f32` bits in an `AtomicU32`, applies stack-allocated ~5 ms linear micro-fades on pause, resume, stop, seek, and EQ enable/bypass toggles, and fills any underrun with silence. It must never allocate, lock, panic, log, access channels, or perform I/O.
 
-For gapless playback, the UI peeks at the queue and sends `PreloadNext`. The decoder prepares the next track and appends its first samples immediately after the final samples of the current track. Advance the queue once on `TrackChanged`. Keep the output stream open across the transition.
+For gapless playback, the UI peeks at the queue and sends `PreloadNext`. The decoder prepares the next track and appends its first samples immediately after the final samples of the current track with no fade across the boundary. When a mode, folder, or filter change removes a preloaded successor, the UI sends `CancelPreload` to drop it (discarding queued successor PCM only if already buffered and rewinding the open track without reopening from disk). Advance the queue once on `TrackChanged`. Keep the output stream open across transitions. On a fatal stream error (`StreamFailed`, `DeviceNotAvailable`, etc.), the decoder drops the broken stream, preserves the current track and position, updates `Status` and `Equalizer` sample rate on rebuild, and parks idle without spinning. It re-opens the default output device only on explicit `Reconnect` or a playback command (`Play`/`Resume`).
 
-`QueueManager::with_current` follows the visible FLAC and MP3 rows. If the current track leaves the list, it can finish and the first playable entry in queue order becomes next. `replace_range` updates affected entries as tags arrive, preserving shuffle history when only the order changes.
+`QueueManager::with_current` follows the visible playable rows (FLAC, MP3, WAV, OGG, and M4A). If the current track leaves the list, it can finish and the first playable entry in queue order becomes next. `replace_range` updates affected entries as tags arrive, preserving shuffle history when only the order changes.
 
 ## Desktop UI
 
-Use a dark, minimal Iced window titled **Clef**, with an inline vector logo mark beside the sidebar wordmark and a matching procedural 64x64 anti-aliased RGBA window icon (plus an embedded multi-size Windows `.ico` resource and system tray icon with show/hide, play/pause, previous, next, and quit; clicking the window close button hides to tray when the tray is active). Place the folder tree, quick filter, and **Open Folder** action on the left and the track list in the center. The now-playing header shows rounded, cached cover art and a codec and sample-rate badge. The bottom bar provides previous, play/pause, next, shuffle, repeat, seek, volume, and an **EQ** toggle that opens a 10-band graphic equalizer drawer with preamp, bypass toggle, presets, and reset.
+Use a dark, minimal Iced window titled **Clef**, with an inline vector logo mark beside the sidebar wordmark and a matching procedural 64x64 anti-aliased RGBA window icon (plus an embedded multi-size Windows `.ico` resource and system tray icon with show/hide, play/pause, previous, next, quit, and dynamic UTF-16-safe tooltip showing `"Clef — <track title>"` when playing or paused and `"Clef"` when stopped; clicking the window close button hides to tray when the tray is active). Place the folder tree, quick filter, and **Open Folder** action on the left and the track list in the center. The now-playing header shows rounded, cached cover art and a codec and sample-rate badge. The bottom bar provides previous, play/pause, next, shuffle, repeat, seek, clickable mute/volume, and an **EQ** toggle that opens a 10-band graphic equalizer drawer with preamp, bypass toggle, presets, and reset. Keyboard and scroll EQ edits persist after a ~400 ms idle debounce (or immediately on slider release). When audio output fails, the error banner offers a **Reconnect** action.
 
-Keep `view()` pure and `update()` testable. Use `iced::Task` for the asynchronous folder picker and offload blocking filesystem and metadata work to workers. Bound the cache of `image::Handle` values. Poll playback position through a `Subscription` only while playing. Route media keys through the same messages as the UI. On Linux, use the `rfd` `xdg-portal` backend without GTK3.
+Keep `view()` pure and `update()` testable. Use `iced::Task` for the asynchronous folder picker and offload blocking filesystem and metadata work to workers. Render the track list and sidebar folder tree as custom virtualized widgets inside `scrollable` without `on_scroll` callbacks, caching width-fitted `Shaping::Auto` text paragraphs in bounded LRUs and static `svg::Handle` icons so scrolling emits zero Elm messages and avoids full-window clip-mask clears. Bound the cache of `image::Handle` values and retain loaded track tags across subfolder switches within the same root (capped at 50,000 entries). Poll playback position through a `Subscription` only while playing, without cloning persisted state on idle ticks. Route media keys through the same messages as the UI. On Linux, use the `rfd` `xdg-portal` backend without GTK3.
 
 Opening the root lists the whole library. Selecting a sidebar folder lists that folder and its descendants. The quick filter matches titles, artists, albums, filenames, and relative folder labels.
 
@@ -45,5 +45,8 @@ Opening the root lists the whole library. Selecting a sidebar folder lists that 
 | --- | --- |
 | Space | Toggle playback |
 | ArrowLeft / ArrowRight | Seek back / forward five seconds |
+| ArrowUp / ArrowDown | Raise / lower volume by 5% (clamped 0–100%) |
+| M | Toggle mute (restores previous non-zero volume) |
+| Ctrl/Cmd+E | Toggle equalizer drawer |
 | Ctrl/Cmd+O | Open a folder |
 | Ctrl/Cmd+F | Focus the quick filter |

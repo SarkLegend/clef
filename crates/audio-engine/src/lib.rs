@@ -1,8 +1,9 @@
 //! Commands and events exchanged between the player and the audio engine.
 //!
-//! Use [`AudioEngine::send`] for local FLAC and MP3 playback and poll
-//! [`AudioEngine::snapshot`] for position. Drain [`AudioEngine::try_event`]
-//! regularly so the bounded queue can deliver every track change and error.
+//! Use [`AudioEngine::send`] for local FLAC, MP3, WAV, OGG, and M4A playback
+//! and poll [`AudioEngine::snapshot`] for position. Drain
+//! [`AudioEngine::try_event`] regularly so the bounded queue can deliver every
+//! track change and error.
 
 use std::{io, path::PathBuf, time::Duration};
 
@@ -33,6 +34,10 @@ pub enum AudioCommand {
     SetVolume(f32),
     /// Prepare a gapless transition without interrupting the current track.
     PreloadNext(PathBuf),
+    /// Discard any preloaded next track without interrupting current playback.
+    CancelPreload,
+    /// Re-open the default audio output device after a stream failure.
+    Reconnect,
 }
 
 impl AudioCommand {

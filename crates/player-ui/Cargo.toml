@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 audio-engine = { path = "../audio-engine" }
-iced = { workspace = true, features = ["image-without-codecs", "svg", "tokio"] }
+iced = { workspace = true, features = ["advanced", "image-without-codecs", "svg", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lru = "0.19"
 player-core.workspace = true

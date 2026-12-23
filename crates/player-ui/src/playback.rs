@@ -69,7 +69,15 @@ impl Player {
     pub fn play_from(&mut self, path: PathBuf) -> Task<Message> {
         let Some(index) = self.queue.index_of(&path) else {
             if !playable(&path) {
-                self.error = Some("Playback supports FLAC and MP3 files.".into());
+                let message = if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"))
+                {
+                    "Opus playback is not supported yet. Supported formats: FLAC, MP3, WAV, OGG, and M4A."
+                } else {
+                    "Playback supports FLAC, MP3, WAV, OGG, and M4A files."
+                };
+                self.error = Some(message.into());
             }
             return Task::none();
         };
@@ -84,6 +92,7 @@ impl Player {
     // Commit the selection only after the bounded command queue accepts Play.
     fn started(&mut self, path: PathBuf, position: Duration) -> Task<Message> {
         self.error = None;
+        self.output_failed = false;
         self.playback = PlaybackState::Playing;
         self.starting = true;
         self.state.track = Some(path);
@@ -134,6 +143,14 @@ impl Player {
         self.state.position = Duration::ZERO;
     }
 
+    pub fn disconnected(&mut self) {
+        self.playback = PlaybackState::Stopped;
+        self.starting = false;
+        self.preload = Preload::default();
+        self.preview = None;
+        self.output_failed = true;
+    }
+
     pub fn seek(&mut self, target: Duration) {
         let target = self.duration().map_or(target, |d| target.min(d));
         self.preview = None;
@@ -157,21 +174,14 @@ impl Player {
         let next = self.queue.peek_next();
         let result = if let Some(path) = next {
             engine.send(AudioCommand::PreloadNext(path.to_owned()))
-        } else if let Some(path) = self.state.track.clone() {
-            // M3 has no cancel-preload command. Reopen at the current position
-            // when changing modes removes the last successor.
-            // Folder and filter changes can also remove that successor.
-            let paused = self.playback == PlaybackState::Paused;
-            engine.play_at(path, self.state.position, paused)
+        } else if self.state.track.is_some() {
+            engine.send(AudioCommand::CancelPreload)
         } else {
             return;
         };
         match result {
             Ok(()) => {
                 self.preload.sent = next.map(Path::to_owned);
-                if next.is_none() {
-                    self.starting = true;
-                }
             }
             Err(AudioError::QueueFull) => self.preload.retry = true,
             Err(error) => self.error = Some(error.to_string()),
@@ -212,11 +222,12 @@ impl Player {
         self.preload();
     }
 
-    pub fn poll(&mut self) -> Task<Message> {
+    pub fn poll(&mut self) -> (Task<Message>, bool) {
         let Some(engine) = self.engine.clone() else {
-            return Task::none();
+            return (Task::none(), false);
         };
         let mut cover_changed = false;
+        let mut track_changed = false;
         loop {
             match engine.try_event() {
                 Ok(None) => break,
@@ -237,11 +248,11 @@ impl Player {
                     // has already buffered the old successor's first samples.
                     if self.queue.peek_next() != Some(&path) {
                         if self.queue.peek_next().is_some() {
-                            return self.navigate(true);
+                            return (self.navigate(true), true);
                         }
                         self.send(AudioCommand::Stop);
                         self.stopped();
-                        return Task::none();
+                        return (Task::none(), false);
                     }
                     self.starting = false;
                     self.queue.next_track();
@@ -255,6 +266,7 @@ impl Player {
                     self.preview = None;
                     self.preload();
                     cover_changed = true;
+                    track_changed = true;
                 }
                 // The engine filters superseded events. Short tracks can finish
                 // before the first position snapshot reaches this window.
@@ -263,10 +275,25 @@ impl Player {
                         self.preload.retry && self.playback == PlaybackState::Playing;
                     self.stopped();
                     if missed_preload {
-                        return self.navigate(true);
+                        return (self.navigate(true), true);
                     }
                 }
                 Ok(Some(AudioEvent::Error(error))) => {
+                    if matches!(
+                        error,
+                        AudioError::StreamFailed
+                            | AudioError::Output(_)
+                            | AudioError::NoOutputDevice
+                            | AudioError::UnsupportedOutput
+                    ) {
+                        let snap = engine.snapshot();
+                        if snap.track == self.state.track {
+                            self.state.position = snap.position;
+                        }
+                        self.error = Some(error.to_string());
+                        self.disconnected();
+                        continue;
+                    }
                     if let AudioError::Open { path, .. } | AudioError::Decode { path, .. } = &error
                         && self.state.track.as_ref() != Some(path)
                     {
@@ -295,7 +322,7 @@ impl Player {
             self.preload();
         }
         if self.playback != PlaybackState::Playing {
-            return task;
+            return (task, track_changed);
         }
         let snapshot = engine.snapshot();
         if snapshot.track == self.state.track && snapshot.state == PlaybackState::Playing {
@@ -305,6 +332,6 @@ impl Player {
         } else if !self.starting && snapshot.state == PlaybackState::Stopped {
             self.stopped();
         }
-        task
+        (task, track_changed)
     }
 }

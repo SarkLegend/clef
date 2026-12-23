@@ -13,13 +13,19 @@ use crate::{
 struct Timeline {
     base: PlaybackSnapshot,
     origin: u64,
+    clock: Arc<Clock>,
+    rate: u32,
 }
 
 // Only the decoder publishes metadata. The audio callback touches the clock alone.
 pub(crate) struct Status {
     current: ArcSwap<Timeline>,
-    clock: Arc<Clock>,
-    rate: u32,
+}
+
+fn frames_to_duration(frames: u64, rate: u32) -> Duration {
+    let rate = u64::from(rate).max(1);
+    Duration::from_secs(frames / rate)
+        + Duration::from_nanos((frames % rate * 1_000_000_000 + rate / 2) / rate)
 }
 
 impl Status {
@@ -27,16 +33,19 @@ impl Status {
         let timeline = self.current.load();
         let mut snapshot = timeline.base.clone();
         if snapshot.state != PlaybackState::Stopped {
-            let frames = self.clock.consumed().saturating_sub(timeline.origin);
-            let rate = u64::from(self.rate);
-            let elapsed = Duration::from_secs(frames / rate)
-                + Duration::from_nanos((frames % rate * 1_000_000_000 + rate / 2) / rate);
+            let frames = timeline.clock.consumed().saturating_sub(timeline.origin);
+            let elapsed = frames_to_duration(frames, timeline.rate);
             snapshot.position = snapshot.position.saturating_add(elapsed);
             if let Some(duration) = snapshot.duration {
                 snapshot.position = snapshot.position.min(duration);
             }
         }
         snapshot
+    }
+
+    #[cfg(test)]
+    pub fn sample_rate(&self) -> u32 {
+        self.current.load().rate
     }
 }
 
@@ -45,6 +54,7 @@ pub(crate) struct Pipeline {
     events: Sender<(u64, AudioEvent)>,
     generation: u64,
     pub status: Arc<Status>,
+    rate: u32,
     state: PlaybackState,
     current: Option<Track>,
     origin: u64,
@@ -68,9 +78,9 @@ impl Pipeline {
                     volume: 1.0,
                 },
                 origin: 0,
+                clock: writer.clock.clone(),
+                rate,
             }),
-            clock: writer.clock.clone(),
-            rate,
         });
         (
             Self {
@@ -78,6 +88,7 @@ impl Pipeline {
                 events,
                 generation: 0,
                 status,
+                rate,
                 state: PlaybackState::Stopped,
                 current: None,
                 origin: 0,
@@ -90,6 +101,17 @@ impl Pipeline {
         )
     }
 
+    fn current_position(&self) -> Duration {
+        let frames = self.writer.clock.consumed().saturating_sub(self.origin);
+        let position = self
+            .offset
+            .saturating_add(frames_to_duration(frames, self.rate));
+        self.current
+            .as_ref()
+            .and_then(|t| t.duration)
+            .map_or(position, |duration| position.min(duration))
+    }
+
     fn publish(&self, event: Option<AudioEvent>) {
         self.status.current.store(Arc::new(Timeline {
             base: PlaybackSnapshot {
@@ -100,6 +122,8 @@ impl Pipeline {
                 volume: self.writer.clock.volume(),
             },
             origin: self.origin,
+            clock: self.writer.clock.clone(),
+            rate: self.rate,
         }));
         if let Some(event) = event {
             let _ = self.events.send((self.generation, event));
@@ -130,11 +154,53 @@ impl Pipeline {
     }
 
     pub fn stream_failed(&mut self) -> bool {
-        if !self.writer.clock.failed() {
+        if !self.writer.clock.take_failed() {
             return false;
         }
-        self.fail(AudioError::StreamFailed);
+        self.stream_lost(AudioError::StreamFailed);
         true
+    }
+
+    pub fn stream_lost(&mut self, error: AudioError) {
+        let position = self.current_position();
+        self.writer.play(false);
+        self.writer.discard();
+        self.origin = self.writer.written;
+        self.offset = position;
+        self.next_at = None;
+        self.exhausted = false;
+        self.state = PlaybackState::Stopped;
+        self.publish(Some(AudioEvent::Error(error)));
+    }
+
+    pub fn emit_error(&self, error: AudioError) {
+        let _ = self
+            .events
+            .send((self.generation, AudioEvent::Error(error)));
+    }
+
+    pub fn rebuild(&mut self, new_rate: u32, capacity: usize) -> Result<Output, AudioError> {
+        let volume = self.writer.clock.volume();
+        let eq = self.writer.eq.clone();
+        let position = self.current_position();
+        let (writer, mut output) = Writer::with_shared(capacity, self.rate, volume, eq);
+        output.set_sample_rate(new_rate);
+        self.writer = writer;
+        self.rate = new_rate;
+        self.origin = 0;
+        self.offset = position;
+        self.next_at = None;
+        self.exhausted = false;
+        if let Some(track) = &mut self.current {
+            track.set_output_rate(new_rate);
+            track.seek(position)?;
+        }
+        if let Some(next) = &mut self.next {
+            next.set_output_rate(new_rate);
+            next.seek(Duration::ZERO)?;
+        }
+        self.publish(None);
+        Ok(output)
     }
 
     pub fn fail(&mut self, error: AudioError) {
@@ -147,7 +213,7 @@ impl Pipeline {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.status.rate
+        self.rate
     }
 
     pub fn eq_params(&self) -> Arc<crate::eq::EqParams> {
@@ -176,7 +242,7 @@ impl Pipeline {
             AudioCommand::Play(path) => {
                 // Silence the old selection even if opening its replacement is slow.
                 self.writer.play(false);
-                let mut track = Track::open(path, self.status.rate)?;
+                let mut track = Track::open(path, self.rate)?;
                 track.prime()?;
                 self.reset(Some(track));
             }
@@ -208,10 +274,29 @@ impl Pipeline {
             }
             AudioCommand::PreloadNext(path) if self.current.is_some() && self.next_at.is_none() => {
                 self.next = None;
-                let mut next = Track::open(path, self.status.rate)?;
+                let mut next = Track::open(path, self.rate)?;
                 next.prime()?;
                 self.next = Some(next);
                 self.exhausted = false;
+                return Ok(());
+            }
+            AudioCommand::CancelPreload => {
+                self.next = None;
+                if self.next_at.take().is_some() {
+                    let position = self.current_position();
+                    self.writer.discard();
+                    self.origin = self.writer.written;
+                    self.offset = position;
+                    self.exhausted = false;
+                    if let Some(track) = &mut self.current
+                        && let Err(error) = track.seek(position)
+                    {
+                        self.exhausted = true;
+                        self.publish(None);
+                        return Err(error);
+                    }
+                    self.publish(None);
+                }
                 return Ok(());
             }
             _ => return Ok(()),

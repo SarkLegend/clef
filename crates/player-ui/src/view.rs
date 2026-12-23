@@ -1,38 +1,38 @@
 use std::{fmt::Write, path::Path, time::Duration};
 
 use iced::{
-    Center, Color, ContentFit, Element, Fill, FillPortion, Font, Length, Right, Shadow, Theme,
-    border, color, font, mouse,
+    Center, Color, ContentFit, Element, Fill, Font, Length, Right, Shadow, Theme, border, color,
+    font,
     widget::{
-        Column, Space, button, column, container, image, mouse_area, overlay::menu, pick_list, row,
-        scrollable, slider, svg, text, text_input, toggler, tooltip, vertical_slider,
+        Space, button, column, container, pick_list, row, scrollable, slider, text, text_input,
+        toggler, tooltip, vertical_slider,
     },
 };
-use player_core::{EQ_MAX_DB, EQ_MIN_DB, EqPreset, Folder, ListedTrack, PlaybackState, RepeatMode};
+use player_core::{EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, RepeatMode};
 
 use crate::{
     FILTER, Message, Player, TITLE, TRACKS,
     icons::{
-        ADD, CLOSED, DISMISS, EQ, FOLDER, MUTE, NEXT, ONE, OPEN, PAUSE, PLAY, PREV, REPEAT,
-        SHUFFLE, VOLUME, WAVE, icon, logo,
+        ADD, DISMISS, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, REPEAT, SHUFFLE, VOLUME, icon, logo,
+        record,
     },
-    library::{format, name, playable},
+    library::{format, name},
+    lists,
 };
 
-const BASE: Color = color!(0x12_14_18);
+pub(crate) const BASE: Color = color!(0x12_14_18);
 const PANEL: Color = color!(0x1b_1e_24);
-const RAISED: Color = color!(0x28_2c_34);
+pub(crate) const RAISED: Color = color!(0x28_2c_34);
 const LINE: Color = color!(0x30_35_3e);
-const TEXT: Color = color!(0xf1_f3_f6);
-const MUTED: Color = color!(0xa2_aa_b8);
-const DIM: Color = color!(0x78_81_8f);
-const MINT: Color = color!(0x83_e2_c6);
-const TINT: Color = color!(0x21_3c_38);
-const STRONG: Font = Font {
+pub(crate) const TEXT: Color = color!(0xf1_f3_f6);
+pub(crate) const MUTED: Color = color!(0xa2_aa_b8);
+pub(crate) const DIM: Color = color!(0x78_81_8f);
+pub(crate) const MINT: Color = color!(0x83_e2_c6);
+pub(crate) const TINT: Color = color!(0x21_3c_38);
+pub(crate) const STRONG: Font = Font {
     weight: font::Weight::Semibold,
     ..Font::DEFAULT
 };
-const ROW: f32 = 44.0;
 const BAND_LABELS: [&str; 10] = [
     "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
@@ -82,7 +82,7 @@ fn line<'a>(
             .size(size)
             .color(color)
             .font(font)
-            .shaping(text::Shaping::Advanced)
+            .shaping(text::Shaping::Auto)
             .wrapping(text::Wrapping::None),
     )
     .width(width)
@@ -131,7 +131,7 @@ fn open_folder() -> Item<'static> {
     button(
         container(
             row![
-                icon(ADD, 18, BASE),
+                icon(&ADD, 18, BASE),
                 text("Open Folder").size(14).font(STRONG)
             ]
             .spacing(9)
@@ -146,61 +146,9 @@ fn open_folder() -> Item<'static> {
     .into()
 }
 
-fn tree<'a>(
-    player: &Player,
-    folder: &Folder,
-    depth: u32,
-    mut items: Column<'a, Message>,
-) -> Column<'a, Message> {
-    let path = &folder.path;
-    let active = player.state.selected_folder.as_ref() == Some(path);
-    let collapsed = !player.library.expanded.contains(path);
-    let color = if active { MINT } else { MUTED };
-    let arrow: Item<'_> = if folder.children.is_empty() {
-        Space::new().width(21).into()
-    } else {
-        button(icon(if collapsed { CLOSED } else { OPEN }, 15, color))
-            .padding(3)
-            .style(control(false, false))
-            .on_press(Message::Collapse(path.clone()))
-            .into()
-    };
-    let label = row![
-        icon(FOLDER, 15, color),
-        line(
-            name(path),
-            13,
-            if active { MINT } else { TEXT },
-            Font::DEFAULT,
-            Fill
-        ),
-        text(folder.track_count).size(12).color(color)
-    ]
-    .spacing(7)
-    .align_y(Center);
-    items = items.push(
-        row![
-            Space::new().width(11 * depth.min(7)),
-            arrow,
-            button(label)
-                .width(Fill)
-                .padding([8, 7])
-                .style(control(active, false))
-                .on_press(Message::Folder(path.clone())),
-        ]
-        .align_y(Center),
-    );
-    if !collapsed {
-        for child in &folder.children {
-            items = tree(player, child, depth + 1, items);
-        }
-    }
-    items
-}
-
 fn sidebar(player: &Player) -> Item<'_> {
-    let folders: Item<'_> = if let Some(root) = &player.library.root {
-        scrollable(tree(player, root, 0, column![].spacing(2)))
+    let folders: Item<'_> = if player.library.root.is_some() {
+        scrollable(lists::folder_tree(player))
             .direction(vertical())
             .style(scrollbar)
             .height(Fill)
@@ -261,6 +209,7 @@ fn sidebar(player: &Player) -> Item<'_> {
             divider(),
             hint("Open folder", "O"),
             hint("Filter tracks", "F"),
+            hint("Equalizer", "E"),
         ]
         .spacing(12),
     )
@@ -271,15 +220,6 @@ fn sidebar(player: &Player) -> Item<'_> {
     .into()
 }
 
-fn record(width: f32) -> Item<'static> {
-    svg(svg::Handle::from_memory(
-        include_bytes!("record.svg").as_slice(),
-    ))
-    .width(width)
-    .height(width * 156.0 / 216.0)
-    .into()
-}
-
 fn header(player: &Player) -> Item<'_> {
     let path = player.state.track.as_ref();
     let tags = path.and_then(|path| player.library.tags.get(path));
@@ -287,7 +227,7 @@ fn header(player: &Player) -> Item<'_> {
         .and_then(|p| player.library.covers.peek(p))
         .and_then(Option::as_ref);
     let art: Item<'_> = if let Some(handle) = cover {
-        image(handle.clone())
+        iced::widget::image(handle.clone())
             .width(98)
             .height(98)
             .content_fit(ContentFit::Cover)
@@ -349,7 +289,7 @@ fn header(player: &Player) -> Item<'_> {
         .into()
 }
 
-fn time(duration: Duration) -> String {
+pub(crate) fn time(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds >= 3600 {
         format!(
@@ -363,80 +303,7 @@ fn time(duration: Duration) -> String {
     }
 }
 
-fn track(player: &Player, track: &ListedTrack, index: usize) -> Item<'static> {
-    let path = track.path.as_path();
-    let current = player.state.track.as_deref() == Some(path);
-    let selected = player.library.selected.as_deref() == Some(path);
-    let info = player.library.tags.get(path);
-    let title = info
-        .and_then(|tag| tag.title.clone())
-        .unwrap_or_else(|| name(path));
-    let artist = info.and_then(|tag| tag.artist.as_deref()).unwrap_or("—");
-    let duration = info
-        .and_then(|tag| tag.duration)
-        .map_or_else(|| "—".into(), time);
-    let number: Item<'_> = if current {
-        container(icon(WAVE, 16, MINT)).width(30).into()
-    } else {
-        text(index + 1).width(30).color(DIM).size(12).into()
-    };
-    let color = if current {
-        MINT
-    } else if playable(path) {
-        TEXT
-    } else {
-        MUTED
-    };
-    let mut details = column![line(title, 14, color, STRONG, Fill)].width(FillPortion(3));
-    if !track.relative_folder.is_empty() {
-        details = details.push(line(
-            track.relative_folder.as_ref(),
-            11,
-            MUTED,
-            Font::DEFAULT,
-            Fill,
-        ));
-    }
-    let content = row![
-        number,
-        details,
-        line(artist, 13, MUTED, Font::DEFAULT, FillPortion(2)),
-        container(badge(format(path), current)).width(64),
-        text(duration)
-            .align_x(Right)
-            .size(13)
-            .color(MUTED)
-            .width(58),
-    ]
-    .spacing(10)
-    .align_y(Center);
-    let background = if current {
-        TINT
-    } else if selected {
-        RAISED
-    } else {
-        BASE
-    };
-    mouse_area(
-        container(content)
-            .padding([0, 12])
-            .center_y(ROW)
-            .width(Fill)
-            .style(move |_| surface(background, 7.0)),
-    )
-    .interaction(mouse::Interaction::Pointer)
-    .on_press(Message::Select(path.to_owned()))
-    .on_double_click(Message::PlayFrom(path.to_owned()))
-    .into()
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Iced uses f32 pixels. Row offsets saturate at zero and the viewport is bounded by the track count"
-)]
-fn tracks(player: &Player, folder: &Path) -> Item<'static> {
+fn tracks<'a>(player: &'a Player, folder: &Path) -> Item<'a> {
     let count = player.library.rows.len();
     let caption = if count == 1 {
         "1 track".to_owned()
@@ -452,14 +319,14 @@ fn tracks(player: &Player, folder: &Path) -> Item<'static> {
     let label = |title| text(title).font(STRONG).color(MUTED).size(11);
     let fields = row![
         label("#").width(30),
-        label("TITLE").width(FillPortion(3)),
-        label("ARTIST").width(FillPortion(2)),
+        label("TITLE").width(iced::FillPortion(3)),
+        label("ARTIST").width(iced::FillPortion(2)),
         label("FORMAT").width(64),
         label("TIME").width(58).align_x(Right)
     ]
     .padding([0, 12])
     .spacing(10);
-    let body: Item<'_> = if count == 0 {
+    let body: Item<'a> = if count == 0 {
         let hint = if player.library.tracks.is_empty() {
             "No tracks in this folder"
         } else {
@@ -470,24 +337,12 @@ fn tracks(player: &Player, folder: &Path) -> Item<'static> {
             .center_y(Fill)
             .into()
     } else {
-        // Preserve the full scroll extent but build widgets only near the viewport.
-        let first = player.library.first_row.saturating_sub(6).min(count);
-        let visible = (player.height / ROW).ceil() as usize;
-        let end = first.saturating_add(visible).saturating_add(12).min(count);
-        let mut rows = column![Space::new().height(first as f32 * ROW)];
-        for (index, &source) in player.library.rows[first..end].iter().enumerate() {
-            if let Some(entry) = player.library.tracks.get(source) {
-                rows = rows.push(track(player, entry, first + index));
-            }
-        }
-        rows = rows.push(Space::new().height((count - end) as f32 * ROW));
-        scrollable(rows)
+        scrollable(lists::track_list(player))
             .id(TRACKS)
             .height(Fill)
             .width(Fill)
             .direction(vertical())
             .style(scrollbar)
-            .on_scroll(|v| Message::Scroll((v.absolute_offset().y / ROW) as usize))
             .into()
     };
     column![title, fields, divider(), body]
@@ -536,19 +391,27 @@ fn main_panel(player: &Player) -> Item<'_> {
     };
     let mut panel = column![content].spacing(12).height(Fill);
     if let Some(error) = &player.error {
+        let mut banner = row![line(error, 13, color!(0xff_c7_ac), Font::DEFAULT, Fill)]
+            .spacing(8)
+            .align_y(Center);
+        if player.output_failed || (player.engine.is_none() && !player.opening_audio) {
+            banner = banner.push(
+                button(text("Reconnect").size(12).font(STRONG))
+                    .padding([4, 10])
+                    .style(control(true, false))
+                    .on_press(Message::Reconnect),
+            );
+        }
+        banner = banner.push(
+            button(icon(&DISMISS, 15, TEXT))
+                .padding(4)
+                .style(control(false, false))
+                .on_press(Message::Dismiss),
+        );
         panel = panel.push(
-            container(
-                row![
-                    line(error, 13, color!(0xff_c7_ac), Font::DEFAULT, Fill),
-                    button(icon(DISMISS, 15, TEXT))
-                        .padding(4)
-                        .style(control(false, false))
-                        .on_press(Message::Dismiss),
-                ]
-                .align_y(Center),
-            )
-            .padding([6, 12])
-            .style(|_| surface(color!(0x3c_2b_28), 8.0)),
+            container(banner)
+                .padding([6, 12])
+                .style(|_| surface(color!(0x3c_2b_28), 8.0)),
         );
     }
     container(panel)
@@ -559,7 +422,7 @@ fn main_panel(player: &Player) -> Item<'_> {
 }
 
 fn transport(
-    data: &'static str,
+    data: &'static std::sync::LazyLock<iced::widget::svg::Handle>,
     label: &'static str,
     action: Message,
     active: bool,
@@ -648,8 +511,8 @@ fn eq_pick_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style 
     }
 }
 
-fn eq_menu_style(_theme: &Theme) -> menu::Style {
-    menu::Style {
+fn eq_menu_style(_theme: &Theme) -> iced::widget::overlay::menu::Style {
+    iced::widget::overlay::menu::Style {
         background: PANEL.into(),
         border: border::rounded(6).width(1).color(LINE),
         text_color: TEXT,
@@ -712,7 +575,7 @@ fn eq_drawer(player: &Player) -> Item<'_> {
             .padding([5, 10])
             .style(control(false, false))
             .on_press(Message::EqReset),
-        button(icon(DISMISS, 15, MUTED))
+        button(icon(&DISMISS, 15, MUTED))
             .padding(5)
             .style(control(false, false))
             .on_press(Message::ToggleEq),
@@ -747,21 +610,21 @@ fn eq_drawer(player: &Player) -> Item<'_> {
 
 fn bottom(player: &Player) -> Item<'_> {
     let (toggle, label) = if player.playback == PlaybackState::Playing {
-        (PAUSE, "Pause")
+        (&PAUSE, "Pause")
     } else {
-        (PLAY, "Play")
+        (&PLAY, "Play")
     };
     let (repeat, mode) = match player.state.repeat {
-        RepeatMode::Off => (REPEAT, "Repeat off"),
-        RepeatMode::All => (REPEAT, "Repeat all"),
-        RepeatMode::One => (ONE, "Repeat one"),
+        RepeatMode::Off => (&REPEAT, "Repeat off"),
+        RepeatMode::All => (&REPEAT, "Repeat all"),
+        RepeatMode::One => (&ONE, "Repeat one"),
     };
     let shuffle = player.state.shuffle;
     let controls = row![
-        transport(SHUFFLE, "Shuffle", Message::Shuffle(!shuffle), shuffle),
-        transport(PREV, "Previous", Message::Previous, false),
+        transport(&SHUFFLE, "Shuffle", Message::Shuffle(!shuffle), shuffle),
+        transport(&PREV, "Previous", Message::Previous, false),
         transport(toggle, label, Message::Toggle, false),
-        transport(NEXT, "Next", Message::Next, false),
+        transport(&NEXT, "Next", Message::Next, false),
         transport(
             repeat,
             mode,
@@ -800,8 +663,23 @@ fn bottom(player: &Player) -> Item<'_> {
     .align_y(Center)
     .width(Fill);
     let gain = player.state.volume;
+    let mute_button = tooltip(
+        button(icon(if gain == 0.0 { &MUTE } else { &VOLUME }, 19, MUTED))
+            .padding(4)
+            .style(control(false, false))
+            .on_press(Message::ToggleMute),
+        text(if gain == 0.0 {
+            "Unmute (M)"
+        } else {
+            "Mute (M)"
+        })
+        .size(12),
+        tooltip::Position::Top,
+    )
+    .style(|_| surface(RAISED, 5.0))
+    .padding(6);
     let volume = row![
-        icon(if gain == 0.0 { MUTE } else { VOLUME }, 19, MUTED),
+        mute_button,
         slider(0.0..=1.0, gain, Message::Volume)
             .width(96)
             .step(0.01_f32)
@@ -818,7 +696,7 @@ fn bottom(player: &Player) -> Item<'_> {
     let eq_button = tooltip(
         button(
             row![
-                icon(EQ, 16, if eq_active { MINT } else { MUTED }),
+                icon(&EQ, 16, if eq_active { MINT } else { MUTED }),
                 text("EQ")
                     .size(12)
                     .font(STRONG)

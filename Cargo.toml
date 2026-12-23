@@ -26,3 +26,45 @@ panic = "abort"
 
 [profile.release.package.audio-engine]
 opt-level = 3
+
+[profile.release.package.player-ui]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.release.package.iced_graphics]
+opt-level = 3
+
+[profile.release.package.iced_widget]
+opt-level = 3
+
+[profile.release.package.iced_core]
+opt-level = 3
+
+[profile.release.package.cosmic-text]
+opt-level = 3
+
+[profile.release.package.swash]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.zeno]
+opt-level = 3
+
+[profile.release.package."kurbo:0.10.4"]
+opt-level = 3
+
+[profile.release.package."skrifa:0.37.0"]
+opt-level = 3
+
+[profile.release.package."skrifa:0.50.0"]
+opt-level = 3

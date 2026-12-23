@@ -18,9 +18,19 @@ use crate::{Message, Player, UiError, worker};
 
 const BATCH: usize = 48;
 const ART_SIZE: u32 = 192;
+const MAX_CACHED_TAGS: usize = 50_000;
 // Each cached handle owns at most 192 * 192 * 4 bytes, for 3.375 MiB total.
 fn cover_count() -> NonZeroUsize {
     NonZeroUsize::new(24).unwrap_or(NonZeroUsize::MIN)
+}
+
+pub struct VisibleFolder {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: u32,
+    pub track_count: usize,
+    pub has_children: bool,
+    pub expanded: bool,
 }
 
 #[derive(Clone)]
@@ -60,12 +70,14 @@ fn queue_entries(tracks: &[ListedTrack], rows: &[usize]) -> (Vec<usize>, Vec<Pat
 
 pub struct Library {
     pub root: Option<Arc<Folder>>,
+    pub visible_folders: Vec<VisibleFolder>,
+    pub folders_revision: u64,
     pub tracks: Vec<ListedTrack>,
     pub expanded: HashSet<PathBuf>,
     pub filter: String,
     pub selected: Option<PathBuf>,
-    pub first_row: usize,
     pub rows: Vec<usize>,
+    pub list_revision: u64,
     // Both index lists are sorted by source row, so a tag batch can update
     // just the affected slice even when some formats are not playable.
     queued_rows: Vec<usize>,
@@ -84,12 +96,14 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             root: None,
+            visible_folders: Vec::new(),
+            folders_revision: 0,
             tracks: Vec::new(),
             expanded: HashSet::new(),
             filter: String::new(),
             selected: None,
-            first_row: 0,
             rows: Vec::new(),
+            list_revision: 0,
             queued_rows: Vec::new(),
             tags: HashMap::new(),
             covers: LruCache::new(cover_count()),
@@ -120,8 +134,12 @@ pub fn format(path: &Path) -> String {
 }
 
 pub fn playable(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac") || ext.eq_ignore_ascii_case("mp3"))
+    const EXTENSIONS: [&str; 5] = ["flac", "mp3", "wav", "ogg", "m4a"];
+    path.extension().is_some_and(|ext| {
+        EXTENSIONS
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    })
 }
 
 #[allow(
@@ -180,6 +198,37 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 }
 
 impl Library {
+    pub fn rebuild_visible_folders(&mut self) {
+        self.visible_folders.clear();
+        if let Some(root) = self.root.clone() {
+            Self::push_visible_folder(&root, 0, &self.expanded, &mut self.visible_folders);
+        }
+        self.folders_revision = self.folders_revision.wrapping_add(1);
+    }
+
+    fn push_visible_folder(
+        folder: &Folder,
+        depth: u32,
+        expanded: &HashSet<PathBuf>,
+        out: &mut Vec<VisibleFolder>,
+    ) {
+        let is_expanded = expanded.contains(&folder.path);
+        let has_children = !folder.children.is_empty();
+        out.push(VisibleFolder {
+            path: folder.path.clone(),
+            name: name(&folder.path),
+            depth,
+            track_count: folder.track_count,
+            has_children,
+            expanded: is_expanded,
+        });
+        if is_expanded {
+            for child in &folder.children {
+                Self::push_visible_folder(child, depth + 1, expanded, out);
+            }
+        }
+    }
+
     pub fn scan(&mut self, root: PathBuf, selected: Option<PathBuf>) -> Task<Message> {
         self.list(move || {
             let tree = Arc::new(FolderScanner::scan(&root)?);
@@ -261,6 +310,10 @@ impl Player {
             self.library.expanded.clear();
             self.library.covers.clear();
             self.library.tags.clear();
+        } else if self.library.tags.len() > MAX_CACHED_TAGS {
+            self.library
+                .tags
+                .retain(|p, _| Some(p) == self.state.track.as_ref());
         }
         for parent in listing.selected.ancestors() {
             self.library.expanded.insert(parent.to_owned());
@@ -268,6 +321,7 @@ impl Player {
         self.state.root_folder = Some(listing.root.path.clone());
         self.state.selected_folder = Some(listing.selected);
         self.library.root = Some(listing.root);
+        self.library.rebuild_visible_folders();
         self.library.generation = request;
         self.library.ordered = 0;
         self.library.tracks = listing.tracks;
@@ -275,7 +329,7 @@ impl Player {
         self.library.queued_rows = listing.queued_rows;
         self.library.filter.clear();
         self.library.selected = None;
-        self.library.first_row = 0;
+        self.library.list_revision = self.library.list_revision.wrapping_add(1);
         self.queue = QueueManager::with_current(listing.paths, self.state.track.as_deref());
         self.queue.set_shuffle(self.state.shuffle);
         self.queue.set_repeat(self.state.repeat);
@@ -286,36 +340,38 @@ impl Player {
             self.engine_duration = None;
             self.preview = None;
         }
-        self.library
-            .tags
-            .retain(|p, _| Some(p) == self.state.track.as_ref());
         Task::batch([self.load_batch(0), self.load_cover(), crate::reset_scroll()])
     }
 
     // Only the active folder is read. Returning to update between batches lets a
     // folder change stop the old work and gives now-playing artwork priority.
-    pub fn load_batch(&self, offset: usize) -> Task<Message> {
-        let tracks = &self.library.tracks;
-        if offset >= tracks.len() {
-            return Task::none();
+    pub fn load_batch(&mut self, mut offset: usize) -> Task<Message> {
+        while offset < self.library.tracks.len() {
+            let end = (offset + BATCH).min(self.library.tracks.len());
+            let paths: Vec<_> = self.library.tracks[offset..end]
+                .iter()
+                .filter(|track| !self.library.tags.contains_key(&track.path))
+                .map(|track| track.path.clone())
+                .collect();
+            if paths.is_empty() {
+                self.order_completed_folders(offset..end);
+                offset = end;
+                continue;
+            }
+            let generation = self.library.generation;
+            return worker(
+                move || {
+                    // Unreadable tags leave a usable filename row.
+                    Ok(paths
+                        .into_iter()
+                        .filter_map(|path| TrackMetadata::read(&path).ok())
+                        .collect::<Vec<_>>()
+                        .into())
+                },
+                move |result| Message::Tags(generation, offset..end, result),
+            );
         }
-        let end = (offset + BATCH).min(tracks.len());
-        let paths: Vec<_> = tracks[offset..end]
-            .iter()
-            .map(|track| track.path.clone())
-            .collect();
-        let generation = self.library.generation;
-        worker(
-            move || {
-                // Unreadable tags leave a usable filename row.
-                Ok(paths
-                    .into_iter()
-                    .filter_map(|path| TrackMetadata::read(&path).ok())
-                    .collect::<Vec<_>>()
-                    .into())
-            },
-            move |result| Message::Tags(generation, offset..end, result),
-        )
+        Task::none()
     }
 
     pub fn accept_tags(
@@ -334,9 +390,18 @@ impl Player {
                 return Task::none();
             }
         };
-        for tag in tags.iter() {
-            self.library.tags.insert(tag.path.clone(), tag.clone());
+        if !tags.is_empty() {
+            for tag in tags.iter() {
+                self.library.tags.insert(tag.path.clone(), tag.clone());
+            }
+            self.library.list_revision = self.library.list_revision.wrapping_add(1);
         }
+        let end = batch.end;
+        self.order_completed_folders(batch);
+        self.load_batch(end)
+    }
+
+    fn order_completed_folders(&mut self, batch: Range<usize>) {
         // Only sort complete folders. Reordering an unread row could skip it
         // or read it twice when an album spans two metadata batches.
         let mut start = batch.start;
@@ -344,6 +409,9 @@ impl Player {
         let end = batch.end;
         let library = &mut self.library;
         for index in batch {
+            if library.ordered > index {
+                continue;
+            }
             if let Some(next) = library.tracks.get(index + 1)
                 && Arc::ptr_eq(
                     &library.tracks[index].relative_folder,
@@ -363,7 +431,6 @@ impl Player {
         if reordered || !library.filter.is_empty() {
             self.refresh_tracks(start..end, reordered);
         }
-        self.load_batch(end)
     }
 
     fn refresh_tracks(&mut self, range: Range<usize>, reordered: bool) {
@@ -386,6 +453,7 @@ impl Player {
             .replace_range(queued.clone(), paths, self.state.track.as_deref());
         library.rows.splice(visible, matches);
         library.queued_rows.splice(queued, playable_rows);
+        library.list_revision = library.list_revision.wrapping_add(1);
         if changed {
             self.preload();
         }

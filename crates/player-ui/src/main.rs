@@ -2,6 +2,7 @@
 
 mod icons;
 mod library;
+mod lists;
 mod media;
 mod playback;
 mod tray;
@@ -100,8 +101,6 @@ enum Message {
     Cover(PathBuf, Result<(TrackMetadata, Option<Handle>), String>),
     FocusFilter,
     Filter(String),
-    Scroll(usize),
-    Height(f32),
     Select(PathBuf),
     Activate,
     PlayFrom(PathBuf),
@@ -118,13 +117,17 @@ enum Message {
     Seek(Duration),
     Skip(bool, Duration),
     Volume(f32),
+    VolumeStep(f32),
+    ToggleMute,
     ToggleEq,
     EqEnabled(bool),
     EqPreset(EqPreset),
     EqPreamp(f32),
     EqBand(usize, f32),
     EqCommit,
+    EqFlush,
     EqReset,
+    Reconnect,
     Tick,
     Opened(window::Id),
     Attach(Option<isize>),
@@ -166,7 +169,6 @@ struct Player {
     tray: Option<tray::Bridge>,
     hidden: bool,
     window: Option<window::Id>,
-    height: f32,
     error: Option<String>,
     restored: bool,
     saving: SaveState,
@@ -174,6 +176,10 @@ struct Player {
     closing: Option<Closing>,
     eq_open: bool,
     eq_dirty: bool,
+    eq_generation: u64,
+    eq_seen_generation: u64,
+    unmute_volume: f32,
+    output_failed: bool,
 }
 
 impl Default for Player {
@@ -192,7 +198,6 @@ impl Default for Player {
             tray: None,
             hidden: false,
             window: None,
-            height: 680.0,
             error: None,
             restored: false,
             saving: SaveState::Idle,
@@ -200,6 +205,10 @@ impl Default for Player {
             closing: None,
             eq_open: false,
             eq_dirty: false,
+            eq_generation: 0,
+            eq_seen_generation: 0,
+            unmute_volume: 1.0,
+            output_failed: false,
         }
     }
 }
@@ -218,10 +227,11 @@ fn shortcut(event: iced::Event, status: event::Status, _: window::Id) -> Option<
     else {
         return None;
     };
-    if modifiers.command() && !repeat {
+    if modifiers.command() && !modifiers.alt() && !modifiers.shift() && !repeat {
         return match key.as_ref() {
-            Key::Character("o") => Some(Message::Open),
-            Key::Character("f") => Some(Message::FocusFilter),
+            Key::Character(c) if c.eq_ignore_ascii_case("o") => Some(Message::Open),
+            Key::Character(c) if c.eq_ignore_ascii_case("f") => Some(Message::FocusFilter),
+            Key::Character(c) if c.eq_ignore_ascii_case("e") => Some(Message::ToggleEq),
             _ => None,
         };
     }
@@ -234,6 +244,9 @@ fn shortcut(event: iced::Event, status: event::Status, _: window::Id) -> Option<
         Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
         Key::Named(Named::ArrowLeft) => Some(Message::Skip(false, Duration::from_secs(5))),
         Key::Named(Named::ArrowRight) => Some(Message::Skip(true, Duration::from_secs(5))),
+        Key::Named(Named::ArrowUp) => Some(Message::VolumeStep(0.05)),
+        Key::Named(Named::ArrowDown) => Some(Message::VolumeStep(-0.05)),
+        Key::Character(c) if c.eq_ignore_ascii_case("m") && !repeat => Some(Message::ToggleMute),
         _ => None,
     }
 }
@@ -261,11 +274,16 @@ impl Player {
         } else {
             Subscription::none()
         };
+        let eq_flush = if self.eq_dirty && self.closing.is_none() {
+            iced::time::every(Duration::from_millis(400)).map(|_| Message::EqFlush)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             clock,
+            eq_flush,
             event::listen_with(shortcut),
             window::open_events().map(Message::Opened),
-            window::resize_events().map(|(_, size)| Message::Height(size.height)),
             window::close_requests().map(|_| Message::WindowClose),
         ])
     }
@@ -286,16 +304,6 @@ impl Player {
         // Skip state cloning and audio polling on pure UI interactions.
         if self.closing.is_none() {
             match message {
-                Message::Scroll(first) => {
-                    if self.library.first_row != first {
-                        self.library.first_row = first;
-                    }
-                    return Task::none();
-                }
-                Message::Height(height) => {
-                    self.height = height;
-                    return Task::none();
-                }
                 Message::ToggleEq => {
                     self.eq_open = !self.eq_open;
                     return Task::none();
@@ -304,19 +312,61 @@ impl Player {
                     if !self.library.expanded.remove(&path) {
                         self.library.expanded.insert(path);
                     }
+                    self.library.rebuild_visible_folders();
                     return Task::none();
+                }
+                Message::EqFlush => {
+                    if !self.eq_dirty {
+                        return Task::none();
+                    }
+                    if self.eq_seen_generation != self.eq_generation {
+                        self.eq_seen_generation = self.eq_generation;
+                        return Task::none();
+                    }
+                    self.eq_dirty = false;
+                    return if self.restored {
+                        self.save()
+                    } else {
+                        Task::none()
+                    };
                 }
                 Message::FocusFilter => return operation::focus(FILTER),
                 Message::Dismiss => {
                     self.error = None;
                     return Task::none();
                 }
+                Message::Tick => {
+                    let prev_playback = self.playback;
+                    let prev_secs = self.state.position.as_secs();
+                    let (task, track_changed) = self.poll();
+                    let transition = prev_playback != self.playback || track_changed;
+                    if let Some(media) = &self.media
+                        && (transition || prev_secs != self.state.position.as_secs())
+                    {
+                        media.publish(self);
+                    }
+                    if transition && self.tray.is_some() {
+                        let tooltip = self.tray_tooltip();
+                        if let Some(tray) = &mut self.tray {
+                            tray.sync(
+                                self.playback == PlaybackState::Playing,
+                                self.hidden,
+                                &tooltip,
+                            );
+                        }
+                    }
+                    return if self.restored && transition {
+                        Task::batch([task, self.save()])
+                    } else {
+                        task
+                    };
+                }
                 _ => {}
             }
         }
         let before = self.state.clone();
         let playback = self.playback;
-        let tick = matches!(message, Message::Tick);
+        let before_hidden = self.hidden;
         let restore = matches!(message, Message::Restored(_));
         let drag = matches!(message, Message::EqBand(..) | Message::EqPreamp(..));
         let commit = matches!(message, Message::EqCommit);
@@ -324,21 +374,25 @@ impl Player {
             message,
             Message::Cover(..) | Message::Attach(_) | Message::Seek(_) | Message::Release
         );
+        let tray_refresh = matches!(
+            message,
+            Message::Cover(..) | Message::Tags(..) | Message::Restored(_) | Message::Opened(_)
+        );
         // A paused decoder can still report failed seeks or preloads. Drain
         // events on interaction so the bounded channel cannot strand Resume.
-        let task = if playback != PlaybackState::Playing
+        let (task, poll_track_changed) = if playback != PlaybackState::Playing
             && self.closing.is_none()
             && self.engine.is_some()
-            && !matches!(
-                message,
-                Message::Close | Message::WindowClose | Message::Tick
-            ) {
-            Task::batch([self.poll(), self.handle(message)])
+            && !matches!(message, Message::Close | Message::WindowClose)
+        {
+            let (polled, changed) = self.poll();
+            (Task::batch([polled, self.handle(message)]), changed)
         } else {
-            self.handle(message)
+            (self.handle(message), false)
         };
 
-        let transition = playback != self.playback || before.track != self.state.track;
+        let transition =
+            playback != self.playback || poll_track_changed || before.track != self.state.track;
         let changed = before != self.state || transition;
         let media_changed = before.track != self.state.track
             || before.position != self.state.position
@@ -346,15 +400,19 @@ impl Player {
             || before.shuffle != self.state.shuffle
             || transition;
         if let Some(media) = &self.media
-            && (refresh
-                || transition
-                || (media_changed
-                    && (!tick || before.position.as_secs() != self.state.position.as_secs())))
+            && (refresh || transition || media_changed)
         {
             media.publish(self);
         }
-        if let Some(tray) = &self.tray {
-            tray.sync(self.playback == PlaybackState::Playing, self.hidden);
+        if self.tray.is_some() && (transition || before_hidden != self.hidden || tray_refresh) {
+            let tooltip = self.tray_tooltip();
+            if let Some(tray) = &mut self.tray {
+                tray.sync(
+                    self.playback == PlaybackState::Playing,
+                    self.hidden,
+                    &tooltip,
+                );
+            }
         }
         if let Some(closing) = &self.closing {
             if self.saving == SaveState::Idle && !closing.audio && !closing.media && !closing.tray {
@@ -364,9 +422,10 @@ impl Player {
         }
         if self.restored
             && !restore
-            && (transition || (changed && !tick && !drag) || (commit && self.eq_dirty))
+            && (transition || (changed && !drag) || (commit && self.eq_dirty))
         {
             self.eq_dirty = false;
+            self.eq_seen_generation = self.eq_generation;
             Task::batch([task, self.save()])
         } else {
             task
@@ -383,6 +442,9 @@ impl Player {
                 self.restored = true;
                 match result {
                     Ok(state) => {
+                        if state.volume > 0.0 {
+                            self.unmute_volume = state.volume;
+                        }
                         self.state = state;
                         if self.engine.is_some() {
                             self.send(AudioCommand::SetVolume(self.state.volume));
@@ -405,11 +467,15 @@ impl Player {
                 } else {
                     match result {
                         Ok(engine) => {
+                            self.output_failed = false;
                             engine.set_eq(&self.state.eq);
                             self.engine = Some(engine);
                             self.send(AudioCommand::SetVolume(self.state.volume));
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.output_failed = true;
+                            self.error = Some(error);
+                        }
                     }
                 }
             }
@@ -446,6 +512,7 @@ impl Player {
                 match result {
                     Ok((info, cover)) => {
                         self.library.tags.insert(path.clone(), info);
+                        self.library.list_revision = self.library.list_revision.wrapping_add(1);
                         self.library.covers.put(path, cover);
                         if !self.library.filter.is_empty() {
                             self.refilter();
@@ -456,7 +523,6 @@ impl Player {
             }
             Message::Filter(query) => {
                 self.library.filter = query;
-                self.library.first_row = 0;
                 self.library.selected = None;
                 self.refilter();
                 return reset_scroll();
@@ -505,40 +571,70 @@ impl Player {
                     self.state.position.saturating_sub(delta)
                 });
             }
-            Message::Volume(gain) => {
-                if gain.is_finite() {
-                    let volume = gain.clamp(0.0, 1.0);
-                    if self.engine.is_none() || self.send(AudioCommand::SetVolume(volume)) {
-                        self.state.volume = volume;
-                    }
+            Message::Volume(gain) => self.set_volume(gain),
+            Message::VolumeStep(delta) => {
+                let target = ((self.state.volume + delta) * 100.0).round() / 100.0;
+                self.set_volume(target);
+            }
+            Message::ToggleMute => {
+                if self.state.volume > 0.0 {
+                    self.set_volume(0.0);
+                } else {
+                    let restore = if self.unmute_volume > 0.0 {
+                        self.unmute_volume
+                    } else {
+                        1.0
+                    };
+                    self.set_volume(restore);
                 }
             }
             Message::EqEnabled(enabled) => {
                 self.state.eq.enabled = enabled;
+                self.eq_dirty = false;
+                self.eq_seen_generation = self.eq_generation;
                 self.apply_eq();
             }
             Message::EqPreset(preset) => {
                 self.state.eq.apply_preset(preset);
+                self.eq_dirty = false;
+                self.eq_seen_generation = self.eq_generation;
                 self.apply_eq();
             }
             Message::EqPreamp(db) => {
                 if self.state.eq.set_preamp(db) {
-                    self.eq_dirty = true;
+                    self.mark_eq_dirty();
                     self.apply_eq();
                 }
             }
             Message::EqBand(band, db) => {
                 if self.state.eq.set_band(band, db) {
-                    self.eq_dirty = true;
+                    self.mark_eq_dirty();
                     self.apply_eq();
                 }
             }
-            Message::EqCommit => {}
+            Message::EqCommit | Message::EqFlush => {}
             Message::EqReset => {
                 self.state.eq.reset();
+                self.eq_dirty = false;
+                self.eq_seen_generation = self.eq_generation;
                 self.apply_eq();
             }
-            Message::Tick => return self.poll(),
+            Message::Reconnect => {
+                if self.engine.is_none() {
+                    if !self.opening_audio {
+                        self.opening_audio = true;
+                        self.error = None;
+                        return worker(
+                            || Ok(Arc::new(AudioEngine::new()?) as Arc<dyn Audio>),
+                            Message::Output,
+                        );
+                    }
+                } else if self.send(AudioCommand::Reconnect) {
+                    self.error = None;
+                    self.output_failed = false;
+                }
+            }
+            Message::Tick => return self.poll().0,
             Message::Opened(id) => {
                 self.window = Some(id);
                 let mut tasks = vec![window::run(id, media::window_handle)];
@@ -608,12 +704,7 @@ impl Player {
                     closing.audio = false;
                 }
             }
-            Message::Scroll(_)
-            | Message::Height(_)
-            | Message::ToggleEq
-            | Message::Collapse(_)
-            | Message::FocusFilter
-            | Message::Dismiss => {}
+            Message::ToggleEq | Message::Collapse(_) | Message::FocusFilter | Message::Dismiss => {}
         }
         Task::none()
     }
@@ -622,6 +713,41 @@ impl Player {
         if let Some(engine) = &self.engine {
             engine.set_eq(&self.state.eq);
         }
+    }
+
+    fn set_volume(&mut self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
+        let volume = gain.clamp(0.0, 1.0);
+        if self.engine.is_none() || self.send(AudioCommand::SetVolume(volume)) {
+            if volume > 0.0 {
+                self.unmute_volume = volume;
+            } else if self.state.volume > 0.0 {
+                self.unmute_volume = self.state.volume;
+            }
+            self.state.volume = volume;
+        }
+    }
+
+    fn mark_eq_dirty(&mut self) {
+        let was_dirty = self.eq_dirty;
+        self.eq_dirty = true;
+        self.eq_generation = self.eq_generation.wrapping_add(1);
+        if !was_dirty {
+            self.eq_seen_generation = self.eq_generation;
+        }
+    }
+
+    fn tray_tooltip(&self) -> String {
+        let title = self.state.track.as_ref().map(|path| {
+            self.library
+                .tags
+                .get(path)
+                .and_then(|tag| tag.title.clone())
+                .unwrap_or_else(|| library::name(path))
+        });
+        tray::format_tooltip(self.playback, title.as_deref())
     }
 
     // Only one atomic replacement runs at a time. Coalesce changes made during

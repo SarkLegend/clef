@@ -83,7 +83,7 @@ fn root() -> Arc<Folder> {
     Arc::new(Folder {
         path: "music".into(),
         track_count: 5,
-        tracks: ["music/a.FLAC", "music/b.ogg", "music/c.mp3", "music/d.mp3"]
+        tracks: ["music/a.FLAC", "music/b.opus", "music/c.mp3", "music/d.mp3"]
             .map(PathBuf::from)
             .into(),
         children: vec![Folder {
@@ -524,7 +524,7 @@ fn root_and_sidebar_workers_list_the_latest_subtree_and_filter_relative_paths() 
     std::fs::create_dir_all(&album).unwrap();
     std::fs::create_dir(&empty).unwrap();
     let files = [
-        artist.join("intro.wav"),
+        artist.join("intro.opus"),
         album.join("2.mp3"),
         album.join("10.flac"),
         root.join("Artist 10/1.mp3"),
@@ -568,7 +568,7 @@ fn root_and_sidebar_workers_list_the_latest_subtree_and_filter_relative_paths() 
     assert_eq!(player.visible_tracks().count(), 0);
     assert_eq!(player.queue.peek_next(), None);
     assert!(player.preload.sent.is_none());
-    assert_eq!(output.take(), [AudioCommand::Play(files[1].clone())]);
+    assert_eq!(output.take(), [AudioCommand::CancelPreload]);
     let result = worker_result(player.update(Message::Folder(root.into())));
     send(&mut player, result);
     assert!(player.visible_tracks().eq(files.iter()));
@@ -584,21 +584,14 @@ fn filtering_to_no_playable_tracks_retries_preload_cancellation_while_paused() {
     send(&mut player, Message::Pause);
     output.take();
     output.capacity.store(0, Ordering::Relaxed);
-    send(&mut player, Message::Filter(".ogg".into()));
+    send(&mut player, Message::Filter(".opus".into()));
     assert_eq!(player.visible_tracks().count(), 1);
     assert_eq!(player.queue.peek_next(), None);
     assert!(player.preload.sent.is_some());
     output.capacity.store(1, Ordering::Relaxed);
     send(&mut player, Message::Next);
     assert_eq!(player.playback, PlaybackState::Paused);
-    assert_eq!(
-        output.take(),
-        [
-            AudioCommand::Play("music/a.FLAC".into()),
-            AudioCommand::Seek(Duration::from_secs(12)),
-            AudioCommand::Pause,
-        ]
-    );
+    assert_eq!(output.take(), [AudioCommand::CancelPreload]);
     assert!(player.preload.sent.is_none());
     assert!(player.error.is_none());
 }
@@ -701,13 +694,21 @@ fn shuffle_and_repeat_refresh_the_non_consuming_preload() {
 #[test]
 fn failed_play_stops_polling_and_unsupported_rows_never_reach_the_decoder() {
     let (mut player, output) = player();
-    send(&mut player, Message::PlayFrom("music/b.ogg".into()));
+    send(&mut player, Message::PlayFrom("music/b.opus".into()));
     assert_eq!(output.take(), []);
-    assert!(player.error.is_some());
+    assert!(
+        player
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Opus") && e.contains("M4A"))
+    );
     send(&mut player, Message::Play);
+    output.playing("music/a.FLAC", 14);
     output.event(AudioEvent::Error(AudioError::StreamFailed));
     send(&mut player, Message::Tick);
     assert_eq!(player.playback, PlaybackState::Stopped);
+    assert_eq!(player.state.position, Duration::from_secs(14));
+    assert!(player.output_failed);
     assert_eq!(player.error, Some(AudioError::StreamFailed.to_string()));
 }
 
@@ -892,14 +893,7 @@ fn turning_repeat_off_on_last_track_clears_the_preload_and_preserves_pause() {
     send(&mut player, Message::Repeat);
     assert!(player.preload.sent.is_none());
     assert_eq!(player.playback, PlaybackState::Paused);
-    assert_eq!(
-        output.take(),
-        [
-            AudioCommand::Play("music/live/e.mp3".into()),
-            AudioCommand::Seek(Duration::from_secs(8)),
-            AudioCommand::Pause,
-        ]
-    );
+    assert_eq!(output.take(), [AudioCommand::CancelPreload]);
 }
 
 #[test]
@@ -1032,16 +1026,354 @@ fn large_library_filter_and_virtualized_view_handle_5000_tracks() {
     let (mut player, _) = player();
     listed(&mut player, big);
     assert_eq!(player.visible_tracks().count(), 5000);
-
-    for row in [0, 2500, 4990] {
-        send(&mut player, Message::Scroll(row));
-        drop(view::view(&player));
-    }
+    drop(view::view(&player));
 
     send(&mut player, Message::Filter("ALBUM 12".into()));
     assert_eq!(player.visible_tracks().count(), 100);
     send(&mut player, Message::Filter("track 042".into()));
     assert_eq!(player.visible_tracks().count(), 50);
+}
+
+struct ScrollableProbe {
+    found: Vec<(Option<iced::widget::Id>, iced::Rectangle, iced::Vector)>,
+}
+
+impl iced::advanced::widget::Operation for ScrollableProbe {
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        bounds: iced::Rectangle,
+        _content_bounds: iced::Rectangle,
+        translation: iced::Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.found.push((id.cloned(), bounds, translation));
+    }
+
+    fn container(&mut self, _id: Option<&iced::widget::Id>, _bounds: iced::Rectangle) {}
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+}
+
+fn find_scrollables(
+    ui: &mut iced_runtime::user_interface::UserInterface<'_, Message, Theme, iced::Renderer>,
+    renderer: &iced::Renderer,
+) -> Vec<(Option<iced::widget::Id>, iced::Rectangle, iced::Vector)> {
+    let mut probe = ScrollableProbe { found: Vec::new() };
+    ui.operate(renderer, &mut probe);
+    probe.found
+}
+
+fn wheel_event(delta_y: f32) -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: delta_y },
+    })
+}
+
+fn click_event() -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+}
+
+#[test]
+fn scrolling_5000_tracks_emits_zero_messages_and_handles_scrolled_clicks() {
+    use iced::advanced::renderer::Headless as _;
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    use std::time::Instant;
+
+    let mut children = Vec::new();
+    for album in 0..50 {
+        let tracks = (0..100)
+            .map(|track| {
+                PathBuf::from(format!(
+                    "lib/Album {album:02}/Long Track Title Number {track:03} For Clipping Check.mp3"
+                ))
+            })
+            .collect();
+        children.push(Folder {
+            path: format!("lib/Album {album:02}").into(),
+            track_count: 100,
+            tracks,
+            children: Vec::new(),
+        });
+    }
+    let big = Arc::new(Folder {
+        path: "lib".into(),
+        track_count: 5000,
+        tracks: Vec::new(),
+        children,
+    });
+    let (mut player, _) = player();
+    listed(&mut player, big);
+    for &idx in &player.library.rows {
+        let path = player.library.tracks[idx].path.clone();
+        player.library.tags.insert(
+            path.clone(),
+            TrackMetadata {
+                path,
+                title: Some(format!(
+                    "A Rather Long Song Title #{idx} With Extra Text To Fit"
+                )),
+                artist: Some("Artist With A Reasonably Long Display Name".into()),
+                album: Some("Album".into()),
+                track_number: None,
+                duration: Some(Duration::from_secs(215)),
+                codec: Some("MP3".into()),
+                sample_rate_hz: Some(44100),
+            },
+        );
+    }
+    player.library.list_revision = player.library.list_revision.wrapping_add(1);
+
+    let size = iced::Size::new(1060.0, 680.0);
+    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    let mut ui = UserInterface::build(view::view(&player), size, Cache::new(), &mut renderer);
+    let scrollables = find_scrollables(&mut ui, &renderer);
+    let track_id = iced::widget::Id::new(TRACKS);
+    let tracks_bounds = scrollables
+        .iter()
+        .find(|(id, _, _)| id.as_ref() == Some(&track_id))
+        .unwrap()
+        .1;
+
+    let mut clipboard = iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+    let cursor = iced::mouse::Cursor::Available(tracks_bounds.center());
+    let draw_style = iced::advanced::renderer::Style {
+        text_color: view::TEXT,
+    };
+
+    // Warm caches with one frame.
+    ui.draw(&mut renderer, &Theme::Dark, &draw_style, cursor);
+    let _ = renderer.screenshot(iced::Size::new(1060, 680), 1.0, view::BASE);
+
+    let frames = 60_u32;
+    let start = Instant::now();
+    for _ in 0..frames {
+        let _ = ui.update(
+            &[wheel_event(-3.0)],
+            cursor,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(messages.is_empty(), "scrolling must not emit Elm messages");
+        ui.draw(&mut renderer, &Theme::Dark, &draw_style, cursor);
+        let _ = renderer.screenshot(iced::Size::new(1060, 680), 1.0, view::BASE);
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "5000-track scroll ({frames} frames): {:.2} ms/frame",
+        elapsed.as_secs_f64() * 1000.0 / f64::from(frames)
+    );
+
+    let after = find_scrollables(&mut ui, &renderer);
+    let (_, bounds, translation) = after
+        .iter()
+        .find(|(id, _, _)| id.as_ref() == Some(&track_id))
+        .unwrap();
+    assert!(translation.y > 0.0, "track list must have scrolled down");
+
+    // Click and double-click the visible row near the top of the scrolled viewport.
+    let target_pos = iced::Point::new(bounds.x + 120.0, bounds.y + lists::ROW * 1.5);
+    let expected_row = ((translation.y + lists::ROW * 1.5) / lists::ROW).floor() as usize;
+    let expected_path = player.library.tracks[player.library.rows[expected_row]]
+        .path
+        .clone();
+    let _ = ui.update(
+        &[click_event()],
+        iced::mouse::Cursor::Available(target_pos),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(&messages[..], [Message::Select(p)] if p == &expected_path));
+    messages.clear();
+
+    // Immediate click on a different row must NOT emit a double-click for row 2.
+    let next_row_pos = iced::Point::new(bounds.x + 120.0, bounds.y + lists::ROW * 2.5);
+    let next_row_path = player.library.tracks[player.library.rows[expected_row + 1]]
+        .path
+        .clone();
+    let _ = ui.update(
+        &[click_event()],
+        iced::mouse::Cursor::Available(next_row_pos),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(&messages[..], [Message::Select(p)] if p == &next_row_path));
+    messages.clear();
+
+    // Second click on that same row emits Select + PlayFrom.
+    let _ = ui.update(
+        &[click_event()],
+        iced::mouse::Cursor::Available(next_row_pos),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(
+        matches!(&messages[..], [Message::Select(a), Message::PlayFrom(b)] if a == &next_row_path && b == &next_row_path)
+    );
+}
+
+#[test]
+fn virtualized_folder_tree_handles_500_folders_collapse_and_selection() {
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    let children: Vec<_> = (0..500)
+        .map(|i| Folder {
+            path: format!("big/Folder {i:03}").into(),
+            track_count: 1,
+            tracks: vec![PathBuf::from(format!("big/Folder {i:03}/a.mp3"))],
+            children: Vec::new(),
+        })
+        .collect();
+    let root = Arc::new(Folder {
+        path: "big".into(),
+        track_count: 500,
+        tracks: Vec::new(),
+        children,
+    });
+    let (mut player, _) = player();
+    send(&mut player, Message::Picked(Some("big".into())));
+    listed(&mut player, root);
+    assert_eq!(player.library.visible_folders.len(), 501);
+
+    let size = iced::Size::new(1060.0, 680.0);
+    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    let mut ui = UserInterface::build(view::view(&player), size, Cache::new(), &mut renderer);
+    let sidebar_bounds = find_scrollables(&mut ui, &renderer)
+        .into_iter()
+        .find(|(id, _, _)| id.is_none())
+        .unwrap()
+        .1;
+
+    let mut clipboard = iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[wheel_event(-5.0), wheel_event(-5.0)],
+        iced::mouse::Cursor::Available(sidebar_bounds.center()),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(
+        messages.is_empty(),
+        "sidebar scrolling must emit zero messages"
+    );
+
+    // Click the root chevron by scrolling back to top first.
+    let cache = ui.into_cache();
+    let mut ui = UserInterface::build(view::view(&player), size, cache, &mut renderer);
+    let (_, bounds, translation) = find_scrollables(&mut ui, &renderer)
+        .into_iter()
+        .find(|(id, _, _)| id.is_none())
+        .unwrap();
+    let scrolled_row =
+        ((translation.y + lists::FOLDER_ROW * 0.5) / lists::FOLDER_ROW).floor() as usize;
+    let expected_folder = player.library.visible_folders[scrolled_row].path.clone();
+    let _ = ui.update(
+        &[click_event()],
+        iced::mouse::Cursor::Available(iced::Point::new(
+            bounds.x + 100.0,
+            bounds.y + lists::FOLDER_ROW * 0.5,
+        )),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(&messages[..], [Message::Folder(p)] if p == &expected_folder));
+    messages.clear();
+    drop(ui);
+
+    // Collapse root directly and confirm visible_folders shrinks to 1, then re-expand to 501.
+    send(&mut player, Message::Collapse("big".into()));
+    assert_eq!(player.library.visible_folders.len(), 1);
+    send(&mut player, Message::Collapse("big".into()));
+    assert_eq!(player.library.visible_folders.len(), 501);
+
+    // Click chevron of root row (at top when not scrolled).
+    let mut ui = UserInterface::build(view::view(&player), size, Cache::new(), &mut renderer);
+    let bounds = find_scrollables(&mut ui, &renderer)
+        .into_iter()
+        .find(|(id, _, _)| id.is_none())
+        .unwrap()
+        .1;
+    let _ = ui.update(
+        &[click_event()],
+        iced::mouse::Cursor::Available(iced::Point::new(
+            bounds.x + 10.0,
+            bounds.y + lists::FOLDER_ROW * 0.5,
+        )),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(&messages[..], [Message::Collapse(p)] if p == Path::new("big")));
+}
+
+#[test]
+fn shape_fitted_truncates_utf8_and_fits_within_max_width() {
+    use iced::advanced::text::Paragraph as _;
+
+    // Ensure the global font system is initialized.
+    let _renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    type P = <iced::Renderer as iced::advanced::text::Renderer>::Paragraph;
+    let samples = [
+        "",
+        "Short title",
+        "A very long ASCII song title that should be truncated cleanly with ellipsis",
+        "日本語の長いトラックタイトル・🎵🎵🎵・café résumé naïve",
+    ];
+    for sample in samples {
+        for max_width in [0.0_f32, 20.0, 80.0, 200.0] {
+            let para = lists::shape_fitted::<P>(sample, 14.0, iced::Font::DEFAULT, max_width);
+            assert!(
+                para.min_width() <= max_width + 0.01,
+                "sample {sample:?} exceeded max_width {max_width}: got {}",
+                para.min_width()
+            );
+        }
+    }
+}
+
+#[test]
+fn intra_root_folder_switch_reuses_cached_tags_without_rereading() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("Sub");
+    std::fs::create_dir(&sub).unwrap();
+    let root_track = root.join("root.mp3");
+    let sub_track = sub.join("sub.mp3");
+    std::fs::write(&root_track, []).unwrap();
+    std::fs::write(&sub_track, []).unwrap();
+
+    let (mut player, _) = player();
+    let listed_msg = worker_result(player.update(Message::Picked(Some(root.into()))));
+    send(&mut player, listed_msg);
+    player
+        .library
+        .tags
+        .insert(root_track.clone(), tags(&root_track.to_string_lossy()));
+    player
+        .library
+        .tags
+        .insert(sub_track.clone(), tags(&sub_track.to_string_lossy()));
+
+    let sub_listed = worker_result(player.update(Message::Folder(sub.clone())));
+    send(&mut player, sub_listed);
+    assert!(player.library.tags.contains_key(&root_track));
+    assert!(player.library.tags.contains_key(&sub_track));
+    assert_eq!(player.load_batch(0).units(), 0);
+
+    let root_listed = worker_result(player.update(Message::Folder(root.into())));
+    send(&mut player, root_listed);
+    assert!(player.library.tags.contains_key(&root_track));
+    assert!(player.library.tags.contains_key(&sub_track));
+    assert_eq!(player.load_batch(0).units(), 0);
 }
 
 #[test]
@@ -1062,4 +1394,245 @@ fn oversized_cover_downscales_to_bounded_thumbnail() {
     };
     assert_eq!((width, height), (192, 192));
     assert_eq!(pixels.len(), 192 * 192 * 4);
+}
+
+#[test]
+fn expanded_formats_are_playable_and_opus_remains_browsable() {
+    let folder = Arc::new(Folder {
+        path: "mixed".into(),
+        track_count: 6,
+        tracks: [
+            "mixed/1.flac",
+            "mixed/2.mp3",
+            "mixed/3.wav",
+            "mixed/4.OGG",
+            "mixed/5.m4a",
+            "mixed/6.opus",
+        ]
+        .map(PathBuf::from)
+        .into(),
+        children: Vec::new(),
+    });
+    let (mut player, output) = player();
+    send(&mut player, Message::Picked(Some("mixed".into())));
+    listed(&mut player, folder);
+    assert_eq!(player.visible_tracks().count(), 6);
+    assert_eq!(player.queue.index_of(Path::new("mixed/5.m4a")), Some(4));
+    assert!(player.queue.index_of(Path::new("mixed/6.opus")).is_none());
+    send(&mut player, Message::PlayFrom("mixed/3.wav".into()));
+    assert_eq!(
+        output.take(),
+        [
+            AudioCommand::Play("mixed/3.wav".into()),
+            AudioCommand::PreloadNext("mixed/4.OGG".into())
+        ]
+    );
+    send(&mut player, Message::PlayFrom("mixed/5.m4a".into()));
+    assert_eq!(output.take(), [AudioCommand::Play("mixed/5.m4a".into())]);
+    send(&mut player, Message::PlayFrom("mixed/6.opus".into()));
+    assert_eq!(output.take(), []);
+    assert!(
+        player
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Opus playback is not supported"))
+    );
+}
+
+#[test]
+fn shortcuts_cover_eq_mute_and_volume_stepping_and_respect_focus() {
+    let key_event = |key: Key, modifiers: Modifiers, status: event::Status| {
+        shortcut(
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            status,
+            window::Id::unique(),
+        )
+    };
+    assert!(matches!(
+        key_event(
+            Key::Character("e".into()),
+            Modifiers::CTRL,
+            event::Status::Captured
+        ),
+        Some(Message::ToggleEq)
+    ));
+    assert!(matches!(
+        key_event(
+            Key::Character("E".into()),
+            Modifiers::CTRL,
+            event::Status::Ignored
+        ),
+        Some(Message::ToggleEq)
+    ));
+    assert!(
+        key_event(
+            Key::Character("m".into()),
+            Modifiers::empty(),
+            event::Status::Captured
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        key_event(
+            Key::Character("m".into()),
+            Modifiers::empty(),
+            event::Status::Ignored
+        ),
+        Some(Message::ToggleMute)
+    ));
+    assert!(
+        key_event(
+            Key::Named(Named::ArrowUp),
+            Modifiers::empty(),
+            event::Status::Captured
+        )
+        .is_none()
+    );
+    assert!(
+        key_event(
+            Key::Named(Named::ArrowDown),
+            Modifiers::empty(),
+            event::Status::Captured
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        key_event(Key::Named(Named::ArrowUp), Modifiers::empty(), event::Status::Ignored),
+        Some(Message::VolumeStep(delta)) if (delta - 0.05).abs() < 1e-6
+    ));
+    assert!(matches!(
+        key_event(Key::Named(Named::ArrowDown), Modifiers::empty(), event::Status::Ignored),
+        Some(Message::VolumeStep(delta)) if (delta + 0.05).abs() < 1e-6
+    ));
+
+    let (mut player, output) = player();
+    send(&mut player, Message::Volume(0.42));
+    send(&mut player, Message::ToggleMute);
+    assert_eq!(player.state.volume, 0.0);
+    send(&mut player, Message::ToggleMute);
+    assert!((player.state.volume - 0.42).abs() < 1e-6);
+
+    // Dragging slider to 0.0 still lets ToggleMute restore previous non-zero volume.
+    send(&mut player, Message::Volume(0.0));
+    send(&mut player, Message::ToggleMute);
+    assert!((player.state.volume - 0.42).abs() < 1e-6);
+
+    // Starting at 0.0 falls back to 1.0 on unmute.
+    let (mut zero_player, _) = self::player();
+    zero_player.state.volume = 0.0;
+    zero_player.unmute_volume = 0.0;
+    send(&mut zero_player, Message::ToggleMute);
+    assert_eq!(zero_player.state.volume, 1.0);
+
+    // Stepping clamps cleanly to 0.0..=1.0.
+    send(&mut player, Message::Volume(0.98));
+    send(&mut player, Message::VolumeStep(0.05));
+    assert_eq!(player.state.volume, 1.0);
+    send(&mut player, Message::Volume(0.03));
+    send(&mut player, Message::VolumeStep(-0.05));
+    assert_eq!(player.state.volume, 0.0);
+    assert!(!output.take().is_empty());
+}
+
+#[test]
+fn tray_tooltip_updates_with_playback_and_truncates_utf16_safely() {
+    let (mut player, _) = player();
+    player.tray = Some(tray::Bridge::mock());
+    send(&mut player, Message::Play);
+    send(
+        &mut player,
+        Message::Cover("music/a.FLAC".into(), Ok((tags("music/a.FLAC"), None))),
+    );
+    send(&mut player, Message::Pause);
+    send(&mut player, Message::Stop);
+    let updates = &player.tray.as_ref().unwrap().tooltip_updates;
+    assert_eq!(
+        updates,
+        &["Clef \u{2014} a.FLAC", "Clef \u{2014} Atlantic", "Clef",]
+    );
+
+    let ascii_long = format!("Clef \u{2014} {}", "a".repeat(200));
+    let encoded_ascii = tray::encode_tip_utf16(&ascii_long);
+    assert_eq!(encoded_ascii[127], 0);
+    assert_eq!(encoded_ascii[126], 0x2026);
+    assert!(String::from_utf16(&encoded_ascii[..127]).is_ok());
+
+    // Place a 2-unit emoji right across the 126-unit boundary so truncation cannot split it.
+    let emoji_edge = format!("{}🎵!", "x".repeat(125));
+    let encoded_emoji = tray::encode_tip_utf16(&emoji_edge);
+    assert_eq!(encoded_emoji[127], 0);
+    let len = encoded_emoji.iter().position(|&u| u == 0).unwrap();
+    assert!(len <= 127);
+    let decoded = String::from_utf16(&encoded_emoji[..len]).unwrap();
+    assert!(decoded.ends_with('\u{2026}'));
+    assert!(!decoded.contains('🎵'));
+}
+
+#[test]
+fn eq_debounce_flushes_after_idle_and_defers_during_continuous_edits() {
+    let (mut player, _) = player();
+    player.restored = true;
+    let idle = player.subscription().units();
+
+    send(&mut player, Message::EqBand(2, 4.0));
+    assert_eq!(player.saving, SaveState::Idle);
+    assert_eq!(player.subscription().units(), idle + 1);
+
+    // Another edit during the debounce window defers the first flush.
+    send(&mut player, Message::EqBand(2, 5.0));
+    send(&mut player, Message::EqFlush);
+    assert_eq!(player.saving, SaveState::Idle);
+    assert!(player.eq_dirty);
+
+    // Once idle, the next flush persists and disables the debounce subscription.
+    send(&mut player, Message::EqFlush);
+    assert_eq!(player.saving, SaveState::Writing);
+    assert!(!player.eq_dirty);
+    assert_eq!(player.subscription().units(), idle);
+
+    // EqCommit saves immediately and cancels the debounce subscription.
+    send(&mut player, Message::Saved(Ok(())));
+    send(&mut player, Message::EqBand(3, -2.0));
+    assert_eq!(player.subscription().units(), idle + 1);
+    send(&mut player, Message::EqCommit);
+    assert_eq!(player.saving, SaveState::Writing);
+    assert!(!player.eq_dirty);
+    assert_eq!(player.subscription().units(), idle);
+}
+
+#[test]
+fn reconnect_action_and_play_retry_recover_after_stream_failure() {
+    let (mut player, output) = player();
+    send(&mut player, Message::Play);
+    output.playing("music/a.FLAC", 19);
+    output.event(AudioEvent::Error(AudioError::StreamFailed));
+    send(&mut player, Message::Tick);
+    assert!(player.output_failed);
+    assert_eq!(player.playback, PlaybackState::Stopped);
+    assert_eq!(player.state.position, Duration::from_secs(19));
+    drop(view::view(&player));
+
+    output.take();
+    send(&mut player, Message::Reconnect);
+    assert!(!player.output_failed);
+    assert!(player.error.is_none());
+    assert_eq!(output.take(), [AudioCommand::Reconnect]);
+
+    send(&mut player, Message::Play);
+    assert_eq!(
+        output.take(),
+        [
+            AudioCommand::Play("music/a.FLAC".into()),
+            AudioCommand::Seek(Duration::from_secs(19)),
+            AudioCommand::PreloadNext("music/c.mp3".into())
+        ]
+    );
 }

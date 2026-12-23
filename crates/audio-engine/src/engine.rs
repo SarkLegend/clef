@@ -42,6 +42,9 @@ pub(crate) enum Request {
     },
 }
 
+pub(crate) type StreamOpener =
+    Box<dyn FnMut(&mut Pipeline) -> Result<Box<dyn StreamTrait + Send>, AudioError> + Send>;
+
 struct Worker(Option<thread::JoinHandle<()>>);
 
 impl Drop for AudioEngine {
@@ -73,20 +76,36 @@ impl AudioEngine {
         if config.sample_rate() == 0 || config.channels() == 0 {
             return Err(AudioError::UnsupportedOutput);
         }
-        let (engine, ()) = Self::launch(config.sample_rate(), |output| {
-            Ok((Some(output.connect(&device, &config)?), ()))
-        })?;
+        let (engine, ()) = Self::launch(
+            config.sample_rate(),
+            |output| {
+                let stream: Box<dyn StreamTrait + Send> =
+                    Box::new(output.connect(&device, &config)?);
+                Ok((Some(stream), ()))
+            },
+            Some(Box::new(open_default_stream)),
+        )?;
         Ok(engine)
     }
 
     #[cfg(test)]
     pub(crate) fn spawn(rate: u32) -> Result<(Self, Output), AudioError> {
-        Self::launch(rate, |output| Ok((None, output)))
+        Self::launch(rate, |output| Ok((None, output)), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_recoverable(
+        rate: u32,
+        stream: Box<dyn StreamTrait + Send>,
+        opener: StreamOpener,
+    ) -> Result<(Self, Output), AudioError> {
+        Self::launch(rate, |output| Ok((Some(stream), output)), Some(opener))
     }
 
     fn launch<T>(
         rate: u32,
-        connect: impl FnOnce(Output) -> Result<(Option<cpal::Stream>, T), AudioError>,
+        connect: impl FnOnce(Output) -> Result<(Option<Box<dyn StreamTrait + Send>>, T), AudioError>,
+        opener: Option<StreamOpener>,
     ) -> Result<(Self, T), AudioError> {
         let (commands, rx) = bounded(32);
         let (tx, events) = bounded(64);
@@ -100,12 +119,7 @@ impl AudioEngine {
         let worker = thread::Builder::new()
             .name("audio-decoder".into())
             .spawn(move || {
-                run(
-                    pipeline,
-                    &rx,
-                    stream.as_ref().map(|s| s as &dyn StreamTrait),
-                    &shutdown,
-                );
+                run(pipeline, &rx, stream, opener, &shutdown);
             })
             .map_err(AudioError::Thread)?;
         Ok((
@@ -176,7 +190,12 @@ impl AudioEngine {
                     if generation == self.generation.load(Ordering::Acquire)
                         || matches!(
                             event,
-                            AudioEvent::Error(AudioError::StreamFailed | AudioError::Output(_))
+                            AudioEvent::Error(
+                                AudioError::StreamFailed
+                                    | AudioError::Output(_)
+                                    | AudioError::NoOutputDevice
+                                    | AudioError::UnsupportedOutput
+                            )
                         )
                     {
                         return Ok(Some(event));
@@ -194,16 +213,44 @@ impl AudioEngine {
         self.status.snapshot()
     }
 
+    #[cfg(test)]
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.status.sample_rate()
+    }
+
     /// Update the real-time equalizer without blocking or using the command queue.
     pub fn set_eq(&self, settings: &EqSettings) {
         self.eq.store(settings);
     }
 }
 
+fn open_default_stream(pipeline: &mut Pipeline) -> Result<Box<dyn StreamTrait + Send>, AudioError> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or(AudioError::NoOutputDevice)?;
+    let config = device.default_output_config()?;
+    let rate = config.sample_rate();
+    if rate == 0 || config.channels() == 0 {
+        return Err(AudioError::UnsupportedOutput);
+    }
+    let output = pipeline.rebuild(rate, (rate as usize / 4).max(1))?;
+    Ok(Box::new(output.connect(&device, &config)?))
+}
+
+fn drain_duration(stream: Option<&(dyn StreamTrait + Send)>, rate: u32) -> Duration {
+    stream
+        .and_then(|s| s.buffer_size().ok())
+        .map_or(Duration::from_millis(100), |frames| {
+            Duration::from_secs_f64(3.0 * f64::from(frames) / f64::from(rate.max(1)))
+                .clamp(Duration::from_millis(100), Duration::from_secs(1))
+        })
+}
+
 pub(crate) fn run(
     mut pipeline: Pipeline,
     commands: &Receiver<Request>,
-    stream: Option<&dyn StreamTrait>,
+    mut stream: Option<Box<dyn StreamTrait + Send>>,
+    mut opener: Option<StreamOpener>,
     closing: &AtomicBool,
 ) {
     let mut running = false;
@@ -211,35 +258,100 @@ pub(crate) fn run(
     // The last callback copies PCM before the host submits its buffer. Keep
     // rendering silence for at least three estimated periods before pausing.
     // Commands interrupt this grace period, including an immediate restart.
-    let drain =
-        stream
-            .and_then(|s| s.buffer_size().ok())
-            .map_or(Duration::from_millis(100), |frames| {
-                Duration::from_secs_f64(3.0 * f64::from(frames) / f64::from(pipeline.sample_rate()))
-                    .clamp(Duration::from_millis(100), Duration::from_secs(1))
-            });
+    let mut drain = drain_duration(stream.as_deref(), pipeline.sample_rate());
     let mut wait = Duration::ZERO;
-    while !closing.load(Ordering::Acquire) && !pipeline.stream_failed() {
-        let command = if pipeline.playing() {
+    while !closing.load(Ordering::Acquire) {
+        if pipeline.stream_failed() {
+            stream = None;
+            running = false;
+            can_pause = true;
+            continue;
+        }
+        let command = if pipeline.playing() && (stream.is_some() || opener.is_none()) {
             commands.recv_timeout(wait)
-        } else if running && can_pause {
+        } else if running && can_pause && stream.is_some() {
             commands.recv_timeout(drain)
         } else {
-            // Idle playback has no deadline. The next command or shutdown wakes us.
+            // Idle or disconnected playback has no deadline. Wait for a command.
             commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match command {
             Ok(command) => {
-                if closing.load(Ordering::Acquire) || pipeline.stream_failed() {
+                if closing.load(Ordering::Acquire) {
                     return;
                 }
+                if pipeline.stream_failed() {
+                    stream = None;
+                    running = false;
+                    can_pause = true;
+                }
                 match command {
-                    Request::Single(command) => pipeline.command(command),
+                    Request::Single(AudioCommand::Reconnect) => {
+                        if let Some(open) = opener.as_mut() {
+                            stream = None;
+                            running = false;
+                            can_pause = true;
+                            match open(&mut pipeline) {
+                                Ok(new_stream) => {
+                                    drain = drain_duration(
+                                        Some(new_stream.as_ref()),
+                                        pipeline.sample_rate(),
+                                    );
+                                    stream = Some(new_stream);
+                                }
+                                Err(error) => pipeline.emit_error(error),
+                            }
+                        }
+                        continue;
+                    }
+                    Request::Single(command) => {
+                        if stream.is_none()
+                            && matches!(command, AudioCommand::Play(_) | AudioCommand::Resume)
+                            && let Some(open) = opener.as_mut()
+                        {
+                            match open(&mut pipeline) {
+                                Ok(new_stream) => {
+                                    running = false;
+                                    can_pause = true;
+                                    drain = drain_duration(
+                                        Some(new_stream.as_ref()),
+                                        pipeline.sample_rate(),
+                                    );
+                                    stream = Some(new_stream);
+                                }
+                                Err(error) => {
+                                    pipeline.emit_error(error);
+                                    continue;
+                                }
+                            }
+                        }
+                        pipeline.command(command);
+                    }
                     Request::Restart {
                         path,
                         position,
                         paused,
                     } => {
+                        if stream.is_none()
+                            && !paused
+                            && let Some(open) = opener.as_mut()
+                        {
+                            match open(&mut pipeline) {
+                                Ok(new_stream) => {
+                                    running = false;
+                                    can_pause = true;
+                                    drain = drain_duration(
+                                        Some(new_stream.as_ref()),
+                                        pipeline.sample_rate(),
+                                    );
+                                    stream = Some(new_stream);
+                                }
+                                Err(error) => {
+                                    pipeline.emit_error(error);
+                                    continue;
+                                }
+                            }
+                        }
                         pipeline.command(AudioCommand::Play(path));
                         if !position.is_zero() {
                             pipeline.command(AudioCommand::Seek(position));
@@ -252,15 +364,17 @@ pub(crate) fn run(
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if !pipeline.playing() => {
-                if let Some(stream) = stream {
-                    match stream.pause() {
+                if let Some(active) = stream.as_deref() {
+                    match active.pause() {
                         Ok(()) => running = false,
                         Err(error) if error.kind() == cpal::ErrorKind::UnsupportedOperation => {
                             can_pause = false;
                         }
                         Err(error) => {
-                            pipeline.fail(error.into());
-                            return;
+                            stream = None;
+                            running = false;
+                            can_pause = true;
+                            pipeline.stream_lost(error.into());
                         }
                     }
                 }
@@ -273,15 +387,18 @@ pub(crate) fn run(
         } else {
             Duration::from_millis(4)
         };
-        if let Some(stream) = stream
+        if let Some(active) = stream.as_deref()
             && pipeline.playing()
             && !running
         {
-            if let Err(error) = stream.play() {
-                pipeline.fail(error.into());
-                return;
+            if let Err(error) = active.play() {
+                stream = None;
+                running = false;
+                can_pause = true;
+                pipeline.stream_lost(error.into());
+            } else {
+                running = true;
             }
-            running = true;
         }
     }
 }

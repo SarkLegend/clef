@@ -1,3 +1,5 @@
+use player_core::PlaybackState;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Show,
@@ -8,13 +10,46 @@ pub enum Action {
     Quit,
 }
 
+pub(crate) fn format_tooltip(playback: PlaybackState, title: Option<&str>) -> String {
+    if matches!(playback, PlaybackState::Playing | PlaybackState::Paused)
+        && let Some(title) = title.filter(|t| !t.is_empty())
+    {
+        format!("Clef \u{2014} {title}")
+    } else {
+        "Clef".to_owned()
+    }
+}
+
+pub(crate) fn encode_tip_utf16(text: &str) -> [u16; 128] {
+    const MAX_UNITS: usize = 127;
+    let mut buffer = [0_u16; 128];
+    let total_units: usize = text.chars().map(char::len_utf16).sum();
+    let limit = if total_units > MAX_UNITS {
+        MAX_UNITS - 1
+    } else {
+        MAX_UNITS
+    };
+    let mut len = 0;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if len + width > limit {
+            break;
+        }
+        len += ch.encode_utf16(&mut buffer[len..]).len();
+    }
+    if total_units > MAX_UNITS {
+        buffer[len] = 0x2026;
+    }
+    buffer
+}
+
 #[cfg(windows)]
 mod platform {
     use std::{
         ffi::c_void,
         ptr::{null, null_mut},
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicIsize, Ordering},
             mpsc,
         },
@@ -31,7 +66,7 @@ mod platform {
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
@@ -47,10 +82,11 @@ mod platform {
         },
     };
 
-    use super::Action;
+    use super::{Action, encode_tip_utf16};
     use crate::{Message, icons};
 
     const TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
     const TRAY_ID: u32 = 1;
     const CMD_TOGGLE_WINDOW: u32 = 1;
     const CMD_TOGGLE_PLAY: u32 = 2;
@@ -62,6 +98,7 @@ mod platform {
         sender: futures_mpsc::UnboundedSender<Action>,
         playing: Arc<AtomicBool>,
         hidden: Arc<AtomicBool>,
+        tooltip: Arc<Mutex<[u16; 128]>>,
         icon: HICON,
         owned_icon: bool,
         taskbar_created: u32,
@@ -71,6 +108,10 @@ mod platform {
         hwnd: Arc<AtomicIsize>,
         playing: Arc<AtomicBool>,
         hidden: Arc<AtomicBool>,
+        tooltip: Arc<Mutex<[u16; 128]>>,
+        last_tooltip: String,
+        #[cfg(test)]
+        pub tooltip_updates: Vec<String>,
         thread: Option<thread::JoinHandle<()>>,
     }
 
@@ -81,10 +122,12 @@ mod platform {
             let hwnd = Arc::new(AtomicIsize::new(0));
             let playing = Arc::new(AtomicBool::new(false));
             let hidden = Arc::new(AtomicBool::new(false));
+            let tooltip = Arc::new(Mutex::new(encode_tip_utf16("Clef")));
 
             let thread_hwnd = hwnd.clone();
             let thread_playing = playing.clone();
             let thread_hidden = hidden.clone();
+            let thread_tooltip = tooltip.clone();
             let thread = thread::Builder::new()
                 .name("clef-tray".into())
                 .spawn(move || {
@@ -93,6 +136,7 @@ mod platform {
                         &thread_hwnd,
                         thread_playing,
                         thread_hidden,
+                        thread_tooltip,
                         &ready_tx,
                     );
                 })
@@ -110,6 +154,10 @@ mod platform {
                     hwnd,
                     playing,
                     hidden,
+                    tooltip,
+                    last_tooltip: "Clef".to_owned(),
+                    #[cfg(test)]
+                    tooltip_updates: Vec::new(),
                     thread,
                 }),
                 Task::run(receiver, Message::Tray),
@@ -122,13 +170,33 @@ mod platform {
                 hwnd: Arc::new(AtomicIsize::new(0)),
                 playing: Arc::new(AtomicBool::new(false)),
                 hidden: Arc::new(AtomicBool::new(false)),
+                tooltip: Arc::new(Mutex::new(encode_tip_utf16("Clef"))),
+                last_tooltip: "Clef".to_owned(),
+                tooltip_updates: Vec::new(),
                 thread: None,
             }
         }
 
-        pub fn sync(&self, playing: bool, hidden: bool) {
+        pub fn sync(&mut self, playing: bool, hidden: bool, tooltip: &str) {
             self.playing.store(playing, Ordering::Relaxed);
             self.hidden.store(hidden, Ordering::Relaxed);
+            if self.last_tooltip != tooltip {
+                tooltip.clone_into(&mut self.last_tooltip);
+                #[cfg(test)]
+                self.tooltip_updates.push(tooltip.to_owned());
+                let encoded = encode_tip_utf16(tooltip);
+                *self
+                    .tooltip
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = encoded;
+                let raw = self.hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    // SAFETY: `raw` is a valid HWND owned by the live tray thread.
+                    unsafe {
+                        let _ = PostMessageW(raw as HWND, WM_TRAY_UPDATE_TIP, 0, 0);
+                    }
+                }
+            }
         }
 
         fn shutdown(&mut self) {
@@ -155,20 +223,23 @@ mod platform {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
-        let mut nid = NOTIFYICONDATAW {
+    fn notify_data(hwnd: HWND, icon: HICON, tip: [u16; 128]) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
             cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
             hWnd: hwnd,
             uID: TRAY_ID,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY_CALLBACK,
             hIcon: icon,
+            szTip: tip,
             ..Default::default()
-        };
-        for (dst, ch) in nid.szTip.iter_mut().zip("Clef".encode_utf16()) {
-            *dst = ch;
         }
-        nid
+    }
+
+    fn current_tip(tooltip: &Mutex<[u16; 128]>) -> [u16; 128] {
+        *tooltip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     unsafe fn create_fallback_icon() -> Option<HICON> {
@@ -261,6 +332,7 @@ mod platform {
         out_hwnd: &AtomicIsize,
         playing: Arc<AtomicBool>,
         hidden: Arc<AtomicBool>,
+        tooltip: Arc<Mutex<[u16; 128]>>,
         ready: &mpsc::SyncSender<Result<(), ()>>,
     ) {
         let class_name = wide("ClefTrayWindow");
@@ -305,6 +377,7 @@ mod platform {
             sender,
             playing,
             hidden,
+            tooltip: tooltip.clone(),
             icon,
             owned_icon,
             taskbar_created,
@@ -314,7 +387,7 @@ mod platform {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         }
 
-        let nid = notify_data(hwnd, icon);
+        let nid = notify_data(hwnd, icon, current_tip(&tooltip));
         // SAFETY: `nid` points to a valid initialized NOTIFYICONDATAW struct.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if added == 0 {
@@ -431,15 +504,29 @@ mod platform {
                 }
                 return 0;
             }
+            if msg == WM_TRAY_UPDATE_TIP {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+                    hWnd: hwnd,
+                    uID: TRAY_ID,
+                    uFlags: NIF_TIP,
+                    szTip: current_tip(&state.tooltip),
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                return 0;
+            }
             if state.taskbar_created != 0 && msg == state.taskbar_created {
-                let nid = notify_data(hwnd, state.icon);
+                let nid = notify_data(hwnd, state.icon, current_tip(&state.tooltip));
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
                 }
                 return 0;
             }
             if msg == WM_CLOSE {
-                let nid = notify_data(hwnd, state.icon);
+                let nid = notify_data(hwnd, state.icon, current_tip(&state.tooltip));
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     let _ = DestroyWindow(hwnd);
@@ -468,7 +555,11 @@ mod platform {
 
     use crate::Message;
 
-    pub struct Bridge;
+    pub struct Bridge {
+        last_tooltip: String,
+        #[cfg(test)]
+        pub tooltip_updates: Vec<String>,
+    }
 
     impl Bridge {
         pub fn start() -> (Option<Self>, Task<Message>) {
@@ -477,10 +568,19 @@ mod platform {
 
         #[cfg(test)]
         pub fn mock() -> Self {
-            Self
+            Self {
+                last_tooltip: "Clef".to_owned(),
+                tooltip_updates: Vec::new(),
+            }
         }
 
-        pub fn sync(&self, _playing: bool, _hidden: bool) {}
+        pub fn sync(&mut self, _playing: bool, _hidden: bool, tooltip: &str) {
+            if self.last_tooltip != tooltip {
+                tooltip.clone_into(&mut self.last_tooltip);
+                #[cfg(test)]
+                self.tooltip_updates.push(tooltip.to_owned());
+            }
+        }
     }
 }
 

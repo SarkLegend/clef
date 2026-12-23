@@ -10,7 +10,7 @@ use std::sync::{
 
 use crate::{
     AudioError,
-    eq::{EqParams, Equalizer},
+    eq::{EqParams, Equalizer, fade_frames},
 };
 
 #[derive(Default)]
@@ -24,13 +24,18 @@ pub(crate) struct Clock {
 
 impl Clock {
     pub fn report_error(&self, kind: cpal::ErrorKind) {
-        if kind != cpal::ErrorKind::Xrun {
+        if !matches!(
+            kind,
+            cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::RealtimeDenied
+                | cpal::ErrorKind::DeviceChanged
+        ) {
             self.failed.store(true, Ordering::Release);
         }
     }
 
-    pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    pub fn take_failed(&self) -> bool {
+        self.failed.swap(false, Ordering::AcqRel)
     }
 
     pub fn consumed(&self) -> u64 {
@@ -55,22 +60,48 @@ pub(crate) struct Output {
     eq: Arc<EqParams>,
     equalizer: Equalizer,
     read: u64,
+    fade_frames: u32,
+    was_playing: bool,
+    last_frame: [f32; 2],
+    fade_in_from: [f32; 2],
+    fade_in_pos: u32,
+    fade_in_len: u32,
+    fade_out_from: [f32; 2],
+    fade_out_pos: u32,
+    fade_out_len: u32,
 }
 
 impl Writer {
     pub fn new(capacity: usize, sample_rate: u32) -> (Self, Output) {
+        Self::with_shared(capacity, sample_rate, 1.0, Arc::new(EqParams::new()))
+    }
+
+    pub fn with_shared(
+        capacity: usize,
+        sample_rate: u32,
+        volume: f32,
+        eq: Arc<EqParams>,
+    ) -> (Self, Output) {
         let (producer, consumer) = HeapRb::new(capacity).split();
         let clock = Arc::new(Clock {
-            gain: AtomicU32::new(1.0f32.to_bits()),
+            gain: AtomicU32::new(volume.to_bits()),
             ..Clock::default()
         });
-        let eq = Arc::new(EqParams::new());
         let output = Output {
             consumer,
             clock: clock.clone(),
             eq: eq.clone(),
             equalizer: Equalizer::new(sample_rate),
             read: 0,
+            fade_frames: fade_frames(sample_rate),
+            was_playing: false,
+            last_frame: [0.0, 0.0],
+            fade_in_from: [0.0, 0.0],
+            fade_in_pos: 0,
+            fade_in_len: 0,
+            fade_out_from: [0.0, 0.0],
+            fade_out_pos: 0,
+            fade_out_len: 0,
         };
         (
             Self {
@@ -109,6 +140,11 @@ impl Writer {
 }
 
 impl Output {
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.equalizer.set_sample_rate(sample_rate);
+        self.fade_frames = fade_frames(sample_rate);
+    }
+
     pub fn connect(
         mut self,
         device: &cpal::Device,
@@ -116,6 +152,8 @@ impl Output {
     ) -> Result<cpal::Stream, AudioError> {
         let config = supported.config();
         let channels = usize::from(config.channels);
+        self.set_sample_rate(supported.sample_rate());
+        self.equalizer.sync(&self.eq);
         let render: fn(&mut Self, &mut cpal::Data, usize) = match supported.sample_format() {
             SampleFormat::F32 => Self::render_data::<f32>,
             SampleFormat::F64 => Self::render_data::<f64>,
@@ -168,36 +206,106 @@ impl Output {
         self.read = self.read.saturating_add(skipped as u64);
 
         self.equalizer.sync(&self.eq);
-        if channels != 0 && self.clock.playing.load(Ordering::Acquire) {
-            let gain = self.clock.volume();
-            let convert = |sample: f32| {
-                let scaled = sample * gain;
-                // dasp's packed 24-bit conversions require values strictly below +1.
-                if matches!(T::FORMAT, SampleFormat::I24 | SampleFormat::U24) {
-                    T::from_sample(scaled.clamp(-1.0, 1.0f32.next_down()))
-                } else {
-                    T::from_sample(scaled)
+        let playing = self.clock.playing.load(Ordering::Acquire);
+        let convert = |sample: f32| {
+            // dasp's packed 24-bit conversions require values strictly below +1.
+            if matches!(T::FORMAT, SampleFormat::I24 | SampleFormat::U24) {
+                T::from_sample(sample.clamp(-1.0, 1.0f32.next_down()))
+            } else {
+                T::from_sample(sample)
+            }
+        };
+        let write_frame = |dest: &mut [T], out: [f32; 2]| match dest {
+            [mono] => *mono = convert(out[0].midpoint(out[1])),
+            [left, right, ..] => {
+                *left = convert(out[0]);
+                *right = convert(out[1]);
+            }
+            [] => {}
+        };
+        if let Some(slots) = data.len().checked_div(channels) {
+            if playing {
+                if !self.was_playing || skipped > 0 {
+                    self.fade_out_len = 0;
+                    self.fade_out_pos = 0;
+                    self.fade_in_from = self.last_frame;
+                    self.fade_in_pos = 0;
+                    self.fade_in_len = self.fade_frames;
                 }
-            };
-            for dest in data
-                .chunks_exact_mut(channels)
-                .take(available.saturating_sub(skipped))
-            {
-                let Some(frame) = self.consumer.try_pop() else {
-                    break;
-                };
-                let [l, r] = self.equalizer.process_frame(frame);
-                match dest {
-                    [mono] => *mono = convert(l.midpoint(r)),
-                    [left, right, ..] => {
-                        *left = convert(l);
-                        *right = convert(r);
+                self.was_playing = true;
+                let gain = self.clock.volume();
+                let mut rendered = 0usize;
+                for dest in data
+                    .chunks_exact_mut(channels)
+                    .take(available.saturating_sub(skipped))
+                {
+                    let Some(frame) = self.consumer.try_pop() else {
+                        break;
+                    };
+                    let [el, er] = self.equalizer.process_frame(frame);
+                    let target = [el * gain, er * gain];
+                    let out = if self.fade_in_pos < self.fade_in_len {
+                        #[allow(
+                            clippy::cast_precision_loss,
+                            reason = "fade_frames is bounded to ~5 ms of audio samples"
+                        )]
+                        let alpha = (self.fade_in_pos + 1) as f32 / self.fade_in_len as f32;
+                        self.fade_in_pos += 1;
+                        [
+                            self.fade_in_from[0] + (target[0] - self.fade_in_from[0]) * alpha,
+                            self.fade_in_from[1] + (target[1] - self.fade_in_from[1]) * alpha,
+                        ]
+                    } else {
+                        target
+                    };
+                    self.last_frame = [sanitize(out[0]), sanitize(out[1])];
+                    write_frame(dest, out);
+                    self.read = self.read.saturating_add(1);
+                    rendered += 1;
+                }
+                if rendered < slots {
+                    self.last_frame = [0.0, 0.0];
+                }
+            } else {
+                if self.was_playing {
+                    self.was_playing = false;
+                    self.fade_in_len = 0;
+                    self.fade_in_pos = 0;
+                    if self.last_frame != [0.0, 0.0] {
+                        self.fade_out_from = self.last_frame;
+                        self.fade_out_pos = 0;
+                        self.fade_out_len = self.fade_frames;
                     }
-                    [] => {}
                 }
-                self.read = self.read.saturating_add(1);
+                if self.fade_out_pos < self.fade_out_len {
+                    for dest in data.chunks_exact_mut(channels) {
+                        if self.fade_out_pos >= self.fade_out_len {
+                            break;
+                        }
+                        self.fade_out_pos += 1;
+                        #[allow(
+                            clippy::cast_precision_loss,
+                            reason = "fade_frames is bounded to ~5 ms of audio samples"
+                        )]
+                        let remain = (self.fade_out_len - self.fade_out_pos) as f32
+                            / self.fade_out_len as f32;
+                        let out = [
+                            self.fade_out_from[0] * remain,
+                            self.fade_out_from[1] * remain,
+                        ];
+                        self.last_frame = out;
+                        write_frame(dest, out);
+                    }
+                    if self.fade_out_pos >= self.fade_out_len {
+                        self.last_frame = [0.0, 0.0];
+                    }
+                }
             }
         }
         self.clock.read.store(self.read, Ordering::Release);
     }
+}
+
+fn sanitize(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
 }

@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use iced::{
     Color,
     widget::{Svg, svg},
@@ -10,7 +12,14 @@ macro_rules! path {
     };
 }
 
-const LOGO: &str = concat!(
+macro_rules! handle {
+    ($name:ident, $bytes:expr) => {
+        pub static $name: LazyLock<svg::Handle> =
+            LazyLock::new(|| svg::Handle::from_memory($bytes));
+    };
+}
+
+const LOGO_SVG: &str = concat!(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#,
     r##"<rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#213c38" stroke="#2f5a52" stroke-width="1"/>"##,
     r##"<path d="M16.31 7.54A6.2 6.2 0 1 0 16.31 16.46" fill="none" stroke="#83e2c6" stroke-width="2.2" stroke-linecap="round"/>"##,
@@ -19,40 +28,81 @@ const LOGO: &str = concat!(
 );
 pub(crate) const APP_ICON_SIZE: u16 = 64;
 
-pub const FOLDER: &str =
-    path!("M2 7V5a1 1 0 0 1 1-1h6l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 9h20");
-pub const ADD: &str = path!(
-    "M2 7V5a1 1 0 0 1 1-1h6l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM9 13h6m-3-3v6"
+handle!(
+    FOLDER,
+    path!("M2 7V5a1 1 0 0 1 1-1h6l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 9h20")
+        .as_bytes()
 );
-pub const OPEN: &str = path!("M7 10l5 5 5-5");
-pub const CLOSED: &str = path!("M10 7l5 5-5 5");
-pub const WAVE: &str = path!("M3 10v4m4-8v12m5-15v18m5-13v8m4-6v4");
-pub const PREV: &str = path!("M5 5v14M19 5L8 12l11 7Z");
-pub const NEXT: &str = path!("M19 5v14M5 5l11 7-11 7Z");
-pub const PLAY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 4Q6 2 8 3L21 11Q23 12 21 13L8 21Q6 22 6 20Z"/></svg>"#;
-pub const PAUSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4h5v16H5zM14 4h5v16h-5z"/></svg>"#;
-pub const REPEAT: &str =
-    path!("M3 10V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 14v1a3 3 0 0 1-3 3H4m3-3-3 3 3 3");
-pub const ONE: &str =
-    path!("M3 10V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 14v1a3 3 0 0 1-3 3H4m3-3-3 3 3 3M11 11l2-1v4");
-pub const SHUFFLE: &str =
-    path!("M3 6h2q3 0 5 3m4 6q2 3 4 3h3m-3-3 3 3-3 3M3 18h2C11 18 13 6 18 6h3m-3-3 3 3-3 3");
-pub const VOLUME: &str = path!("M3 9h4l5-4v14l-5-4H3ZM16 9q3 3 0 6M19 6q6 6 0 12");
-pub const MUTE: &str = path!("M3 9h4l5-4v14l-5-4H3ZM16 10l5 5m0-5-5 5");
-pub const EQ: &str = path!("M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 15h4");
-pub const DISMISS: &str = path!("M6 6l12 12M6 18 18 6");
+handle!(
+    ADD,
+    path!(
+        "M2 7V5a1 1 0 0 1 1-1h6l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM9 13h6m-3-3v6"
+    )
+    .as_bytes()
+);
+handle!(OPEN, path!("M7 10l5 5 5-5").as_bytes());
+handle!(CLOSED, path!("M10 7l5 5-5 5").as_bytes());
+handle!(
+    WAVE,
+    path!("M3 10v4m4-8v12m5-15v18m5-13v8m4-6v4").as_bytes()
+);
+handle!(PREV, path!("M5 5v14M19 5L8 12l11 7Z").as_bytes());
+handle!(NEXT, path!("M19 5v14M5 5l11 7-11 7Z").as_bytes());
+handle!(
+    PLAY,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 4Q6 2 8 3L21 11Q23 12 21 13L8 21Q6 22 6 20Z"/></svg>"#
+        .as_bytes()
+);
+handle!(
+    PAUSE,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4h5v16H5zM14 4h5v16h-5z"/></svg>"#
+        .as_bytes()
+);
+handle!(
+    REPEAT,
+    path!("M3 10V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 14v1a3 3 0 0 1-3 3H4m3-3-3 3 3 3").as_bytes()
+);
+handle!(
+    ONE,
+    path!("M3 10V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 14v1a3 3 0 0 1-3 3H4m3-3-3 3 3 3M11 11l2-1v4")
+        .as_bytes()
+);
+handle!(
+    SHUFFLE,
+    path!("M3 6h2q3 0 5 3m4 6q2 3 4 3h3m-3-3 3 3-3 3M3 18h2C11 18 13 6 18 6h3m-3-3 3 3-3 3")
+        .as_bytes()
+);
+handle!(
+    VOLUME,
+    path!("M3 9h4l5-4v14l-5-4H3ZM16 9q3 3 0 6M19 6q6 6 0 12").as_bytes()
+);
+handle!(
+    MUTE,
+    path!("M3 9h4l5-4v14l-5-4H3ZM16 10l5 5m0-5-5 5").as_bytes()
+);
+handle!(
+    EQ,
+    path!("M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 15h4").as_bytes()
+);
+handle!(DISMISS, path!("M6 6l12 12M6 18 18 6").as_bytes());
+handle!(LOGO, LOGO_SVG.as_bytes());
+handle!(RECORD, include_bytes!("record.svg").as_slice());
 
-pub fn icon(data: &'static str, size: u32, color: Color) -> Svg<'static> {
-    svg(svg::Handle::from_memory(data.as_bytes()))
+pub fn icon(handle: &'static LazyLock<svg::Handle>, size: u32, color: Color) -> Svg<'static> {
+    svg((*handle).clone())
         .width(size)
         .height(size)
         .style(move |_, _| svg::Style { color: Some(color) })
 }
 
 pub fn logo(size: u32) -> Svg<'static> {
-    svg(svg::Handle::from_memory(LOGO.as_bytes()))
-        .width(size)
-        .height(size)
+    svg(LOGO.clone()).width(size).height(size)
+}
+
+pub fn record(width: f32) -> Svg<'static> {
+    svg(RECORD.clone())
+        .width(width)
+        .height(width * 156.0 / 216.0)
 }
 
 pub fn app_icon() -> Option<window::Icon> {
