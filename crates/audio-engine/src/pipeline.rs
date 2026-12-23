@@ -1,0 +1,279 @@
+use std::{sync::Arc, time::Duration};
+
+use arc_swap::ArcSwap;
+use crossbeam_channel::Sender;
+use player_core::{PlaybackSnapshot, PlaybackState};
+
+use crate::{
+    AudioCommand, AudioError, AudioEvent,
+    decode::Track,
+    output::{Clock, Output, Writer},
+};
+
+struct Timeline {
+    base: PlaybackSnapshot,
+    origin: u64,
+}
+
+// Only the decoder publishes metadata. The audio callback touches the clock alone.
+pub(crate) struct Status {
+    current: ArcSwap<Timeline>,
+    clock: Arc<Clock>,
+    rate: u32,
+}
+
+impl Status {
+    pub fn snapshot(&self) -> PlaybackSnapshot {
+        let timeline = self.current.load();
+        let mut snapshot = timeline.base.clone();
+        if snapshot.state != PlaybackState::Stopped {
+            let frames = self.clock.consumed().saturating_sub(timeline.origin);
+            let rate = u64::from(self.rate);
+            let elapsed = Duration::from_secs(frames / rate)
+                + Duration::from_nanos((frames % rate * 1_000_000_000 + rate / 2) / rate);
+            snapshot.position = snapshot.position.saturating_add(elapsed);
+            if let Some(duration) = snapshot.duration {
+                snapshot.position = snapshot.position.min(duration);
+            }
+        }
+        snapshot
+    }
+}
+
+pub(crate) struct Pipeline {
+    writer: Writer,
+    events: Sender<(u64, AudioEvent)>,
+    generation: u64,
+    pub status: Arc<Status>,
+    state: PlaybackState,
+    current: Option<Track>,
+    origin: u64,
+    offset: Duration,
+    next: Option<Track>,
+    // Absolute output frame where the successor starts, once queued.
+    next_at: Option<u64>,
+    exhausted: bool,
+}
+
+impl Pipeline {
+    pub fn new(rate: u32, capacity: usize, events: Sender<(u64, AudioEvent)>) -> (Self, Output) {
+        let (writer, output) = Writer::new(capacity, rate);
+        let status = Arc::new(Status {
+            current: ArcSwap::from_pointee(Timeline {
+                base: PlaybackSnapshot {
+                    state: PlaybackState::Stopped,
+                    track: None,
+                    position: Duration::ZERO,
+                    duration: None,
+                    volume: 1.0,
+                },
+                origin: 0,
+            }),
+            clock: writer.clock.clone(),
+            rate,
+        });
+        (
+            Self {
+                writer,
+                events,
+                generation: 0,
+                status,
+                state: PlaybackState::Stopped,
+                current: None,
+                origin: 0,
+                offset: Duration::ZERO,
+                next: None,
+                next_at: None,
+                exhausted: false,
+            },
+            output,
+        )
+    }
+
+    fn publish(&self, event: Option<AudioEvent>) {
+        self.status.current.store(Arc::new(Timeline {
+            base: PlaybackSnapshot {
+                state: self.state,
+                track: self.current.as_ref().map(|t| t.path.clone()),
+                position: self.offset,
+                duration: self.current.as_ref().and_then(|t| t.duration),
+                volume: self.writer.clock.volume(),
+            },
+            origin: self.origin,
+        }));
+        if let Some(event) = event {
+            let _ = self.events.send((self.generation, event));
+        }
+        // Snapshots can be polled. Reserve space for track changes, errors, and EOF.
+        if self.events.len() < self.events.capacity().unwrap_or_default() / 2 {
+            let _ = self.events.try_send((
+                self.generation,
+                AudioEvent::Snapshot(self.status.snapshot()),
+            ));
+        }
+    }
+
+    fn reset(&mut self, current: Option<Track>) {
+        self.writer.play(false);
+        self.writer.discard();
+        self.current = current;
+        self.origin = self.writer.written;
+        self.offset = Duration::ZERO;
+        self.next = None;
+        self.next_at = None;
+        self.exhausted = false;
+        self.state = if self.current.is_some() {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Stopped
+        };
+    }
+
+    pub fn stream_failed(&mut self) -> bool {
+        if !self.writer.clock.failed() {
+            return false;
+        }
+        self.fail(AudioError::StreamFailed);
+        true
+    }
+
+    pub fn fail(&mut self, error: AudioError) {
+        self.reset(None);
+        self.publish(Some(AudioEvent::Error(error)));
+    }
+
+    pub fn playing(&self) -> bool {
+        self.state == PlaybackState::Playing
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.status.rate
+    }
+
+    pub fn eq_params(&self) -> Arc<crate::eq::EqParams> {
+        self.writer.eq.clone()
+    }
+
+    pub fn command(&mut self, command: AudioCommand) {
+        self.progress();
+        let replaces = command.replaces_playback();
+        if replaces {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if let Err(error) = self.apply(command) {
+            if replaces {
+                self.fail(error);
+            } else {
+                let _ = self
+                    .events
+                    .send((self.generation, AudioEvent::Error(error)));
+            }
+        }
+    }
+
+    fn apply(&mut self, command: AudioCommand) -> Result<(), AudioError> {
+        match command {
+            AudioCommand::Play(path) => {
+                // Silence the old selection even if opening its replacement is slow.
+                self.writer.play(false);
+                let mut track = Track::open(path, self.status.rate)?;
+                track.prime()?;
+                self.reset(Some(track));
+            }
+            AudioCommand::Pause if self.current.is_some() => self.state = PlaybackState::Paused,
+            AudioCommand::Resume if self.current.is_some() => self.state = PlaybackState::Playing,
+            AudioCommand::Stop => self.reset(None),
+            AudioCommand::Seek(position) => {
+                let Some(track) = &mut self.current else {
+                    return Ok(());
+                };
+                let position = track.duration.map_or(position, |d| d.min(position));
+                if self.next_at.is_some()
+                    && let Some(next) = &mut self.next
+                {
+                    next.seek(Duration::ZERO)?;
+                }
+                track.seek(position)?;
+                self.writer.discard();
+                self.origin = self.writer.written;
+                self.offset = position;
+                self.next_at = None;
+                self.exhausted = false;
+            }
+            AudioCommand::SetVolume(gain) => {
+                if !(0.0..=1.0).contains(&gain) {
+                    return Err(AudioError::InvalidVolume(gain));
+                }
+                self.writer.set_volume(gain);
+            }
+            AudioCommand::PreloadNext(path) if self.current.is_some() && self.next_at.is_none() => {
+                self.next = None;
+                let mut next = Track::open(path, self.status.rate)?;
+                next.prime()?;
+                self.next = Some(next);
+                self.exhausted = false;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        self.writer.play(self.state == PlaybackState::Playing);
+        self.publish(None);
+        Ok(())
+    }
+
+    fn progress(&mut self) {
+        let consumed = self.writer.clock.consumed();
+        if let Some(boundary) = self.next_at
+            && consumed >= boundary
+            && let Some(next) = self.next.take()
+        {
+            let path = next.path.clone();
+            self.current = Some(next);
+            self.origin = boundary;
+            self.offset = Duration::ZERO;
+            self.next_at = None;
+            self.publish(Some(AudioEvent::TrackChanged(path)));
+        }
+        if self.exhausted && consumed >= self.writer.written {
+            self.reset(None);
+            self.publish(Some(AudioEvent::EndOfTrack));
+        }
+    }
+
+    // Work in bounded batches so transport commands can interrupt decoding.
+    pub fn pump(&mut self) -> bool {
+        self.progress();
+        if self.current.is_none() || self.exhausted {
+            return false;
+        }
+        let count = self.writer.vacant().min(1024);
+        let mut remaining = count;
+        while remaining != 0 {
+            let track = if self.next_at.is_some() {
+                &mut self.next
+            } else {
+                &mut self.current
+            };
+            let Some(track) = track else { return false };
+            match track.next_frame() {
+                Ok(Some(frame)) => {
+                    self.writer.push(frame);
+                    remaining -= 1;
+                }
+                Ok(None) if self.next_at.is_none() && self.next.is_some() => {
+                    self.next_at = Some(self.writer.written);
+                }
+                Ok(None) => {
+                    self.exhausted = true;
+                    self.progress();
+                    return false;
+                }
+                Err(error) => {
+                    self.fail(error);
+                    return false;
+                }
+            }
+        }
+        count > 0
+    }
+}

@@ -1,0 +1,310 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use audio_engine::{AudioCommand, AudioEngine, AudioError, AudioEvent};
+use iced::Task;
+use player_core::{EqSettings, PlaybackSnapshot, PlaybackState, RepeatMode};
+
+use crate::{Message, Player, library::playable};
+
+/// The UI only needs nonblocking operations. Tests can supply a headless output.
+pub trait Audio: Send + Sync {
+    fn send(&self, command: AudioCommand) -> Result<(), AudioError>;
+    fn play_at(&self, path: PathBuf, position: Duration, paused: bool) -> Result<(), AudioError>;
+    fn try_event(&self) -> Result<Option<AudioEvent>, AudioError>;
+    fn snapshot(&self) -> PlaybackSnapshot;
+    fn set_eq(&self, settings: &EqSettings);
+}
+
+impl Audio for AudioEngine {
+    fn send(&self, command: AudioCommand) -> Result<(), AudioError> {
+        self.send(command)
+    }
+    fn play_at(&self, path: PathBuf, position: Duration, paused: bool) -> Result<(), AudioError> {
+        self.play_at(path, position, paused)
+    }
+    fn try_event(&self) -> Result<Option<AudioEvent>, AudioError> {
+        self.try_event()
+    }
+    fn snapshot(&self) -> PlaybackSnapshot {
+        self.snapshot()
+    }
+    fn set_eq(&self, settings: &EqSettings) {
+        self.set_eq(settings);
+    }
+}
+
+#[derive(Default)]
+pub struct Preload {
+    pub sent: Option<PathBuf>,
+    retry: bool,
+}
+
+impl Player {
+    pub fn duration(&self) -> Option<Duration> {
+        self.engine_duration
+            .or_else(|| self.library.tags.get(self.state.track.as_ref()?)?.duration)
+    }
+
+    pub fn send(&mut self, command: AudioCommand) -> bool {
+        self.enqueue(|engine| engine.send(command))
+    }
+
+    fn enqueue(&mut self, request: impl FnOnce(&dyn Audio) -> Result<(), AudioError>) -> bool {
+        let Some(engine) = &self.engine else {
+            self.error = Some("Audio output is unavailable.".into());
+            return false;
+        };
+        match request(engine.as_ref()) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn play_from(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(index) = self.queue.index_of(&path) else {
+            if !playable(&path) {
+                self.error = Some("Playback supports FLAC and MP3 files.".into());
+            }
+            return Task::none();
+        };
+        if !self.send(AudioCommand::Play(path.clone())) {
+            return Task::none();
+        }
+        self.queue.select(index);
+        self.library.selected = Some(path.clone());
+        self.started(path, Duration::ZERO)
+    }
+
+    // Commit the selection only after the bounded command queue accepts Play.
+    fn started(&mut self, path: PathBuf, position: Duration) -> Task<Message> {
+        self.error = None;
+        self.playback = PlaybackState::Playing;
+        self.starting = true;
+        self.state.track = Some(path);
+        self.engine_duration = None;
+        self.preview = None;
+        self.preload = Preload::default();
+        self.state.position = position;
+        self.preload();
+        self.load_cover()
+    }
+
+    pub fn play(&mut self) -> Task<Message> {
+        match self.playback {
+            PlaybackState::Playing => {}
+            PlaybackState::Paused => {
+                if self.send(AudioCommand::Resume) {
+                    self.playback = PlaybackState::Playing;
+                }
+            }
+            PlaybackState::Stopped => {
+                if let Some(path) = self.queue.current().map(Path::to_owned) {
+                    let position = self.state.position;
+                    if self.enqueue(|engine| engine.play_at(path.clone(), position, false)) {
+                        return self.started(path, position);
+                    }
+                    return Task::none();
+                }
+                let first = self.visible_tracks().find(|p| playable(p)).cloned();
+                if let Some(path) = self.library.selected.clone().or(first) {
+                    return self.play_from(path);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub fn pause(&mut self) {
+        if self.playback == PlaybackState::Playing && self.send(AudioCommand::Pause) {
+            self.playback = PlaybackState::Paused;
+        }
+    }
+
+    pub fn stopped(&mut self) {
+        self.playback = PlaybackState::Stopped;
+        self.starting = false;
+        self.preload = Preload::default();
+        self.preview = None;
+        self.state.position = Duration::ZERO;
+    }
+
+    pub fn seek(&mut self, target: Duration) {
+        let target = self.duration().map_or(target, |d| target.min(d));
+        self.preview = None;
+        if self.state.track.is_some()
+            && (self.playback == PlaybackState::Stopped || self.send(AudioCommand::Seek(target)))
+        {
+            self.state.position = target;
+        }
+    }
+
+    pub fn preload(&mut self) {
+        self.preload.retry = false;
+        if self.playback == PlaybackState::Stopped
+            || self.queue.peek_next() == self.preload.sent.as_deref()
+        {
+            return;
+        }
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let next = self.queue.peek_next();
+        let result = if let Some(path) = next {
+            engine.send(AudioCommand::PreloadNext(path.to_owned()))
+        } else if let Some(path) = self.state.track.clone() {
+            // M3 has no cancel-preload command. Reopen at the current position
+            // when changing modes removes the last successor.
+            // Folder and filter changes can also remove that successor.
+            let paused = self.playback == PlaybackState::Paused;
+            engine.play_at(path, self.state.position, paused)
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.preload.sent = next.map(Path::to_owned);
+                if next.is_none() {
+                    self.starting = true;
+                }
+            }
+            Err(AudioError::QueueFull) => self.preload.retry = true,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn navigate(&mut self, forward: bool) -> Task<Message> {
+        let target = if forward {
+            self.queue.peek_next()
+        } else {
+            self.queue.peek_previous()
+        };
+        if let Some(path) = target.map(Path::to_owned) {
+            if !self.send(AudioCommand::Play(path.clone())) {
+                return Task::none();
+            }
+            if forward {
+                self.queue.next_track();
+            } else {
+                self.queue.prev_track();
+            }
+            self.library.selected = Some(path.clone());
+            return self.started(path, Duration::ZERO);
+        }
+        if !forward {
+            self.seek(Duration::ZERO);
+        }
+        Task::none()
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        self.state.repeat = match self.state.repeat {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        };
+        self.queue.set_repeat(self.state.repeat);
+        self.preload();
+    }
+
+    pub fn poll(&mut self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let mut cover_changed = false;
+        loop {
+            match engine.try_event() {
+                Ok(None) => break,
+                Err(error) => {
+                    self.error.get_or_insert_with(|| error.to_string());
+                    self.stopped();
+                    break;
+                }
+                Ok(Some(AudioEvent::Snapshot(snapshot))) => {
+                    if snapshot.track == self.state.track
+                        && snapshot.state == PlaybackState::Playing
+                    {
+                        self.starting = false;
+                    }
+                }
+                Ok(Some(AudioEvent::TrackChanged(path))) => {
+                    // A change of shuffle or repeat can arrive after the decoder
+                    // has already buffered the old successor's first samples.
+                    if self.queue.peek_next() != Some(&path) {
+                        if self.queue.peek_next().is_some() {
+                            return self.navigate(true);
+                        }
+                        self.send(AudioCommand::Stop);
+                        self.stopped();
+                        return Task::none();
+                    }
+                    self.starting = false;
+                    self.queue.next_track();
+                    if self.library.selected == self.state.track {
+                        self.library.selected = Some(path.clone());
+                    }
+                    self.preload = Preload::default();
+                    self.state.track = Some(path);
+                    self.state.position = Duration::ZERO;
+                    self.engine_duration = None;
+                    self.preview = None;
+                    self.preload();
+                    cover_changed = true;
+                }
+                // The engine filters superseded events. Short tracks can finish
+                // before the first position snapshot reaches this window.
+                Ok(Some(AudioEvent::EndOfTrack)) => {
+                    let missed_preload =
+                        self.preload.retry && self.playback == PlaybackState::Playing;
+                    self.stopped();
+                    if missed_preload {
+                        return self.navigate(true);
+                    }
+                }
+                Ok(Some(AudioEvent::Error(error))) => {
+                    if let AudioError::Open { path, .. } | AudioError::Decode { path, .. } = &error
+                        && self.state.track.as_ref() != Some(path)
+                    {
+                        // Preload failures must not stop the current track. A
+                        // failure from a superseded Play request is stale.
+                        if self.preload.sent.as_ref() == Some(path) {
+                            self.preload.sent = None;
+                            self.error = Some(error.to_string());
+                        }
+                        continue;
+                    }
+                    self.error = Some(error.to_string());
+                    if self.starting {
+                        self.send(AudioCommand::Stop);
+                        self.stopped();
+                    }
+                }
+            }
+        }
+        let task = if cover_changed {
+            self.load_cover()
+        } else {
+            Task::none()
+        };
+        if self.preload.retry {
+            self.preload();
+        }
+        if self.playback != PlaybackState::Playing {
+            return task;
+        }
+        let snapshot = engine.snapshot();
+        if snapshot.track == self.state.track && snapshot.state == PlaybackState::Playing {
+            self.starting = false;
+            self.state.position = snapshot.position;
+            self.engine_duration = snapshot.duration;
+        } else if !self.starting && snapshot.state == PlaybackState::Stopped {
+            self.stopped();
+        }
+        task
+    }
+}
