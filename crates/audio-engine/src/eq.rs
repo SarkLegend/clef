@@ -41,7 +41,8 @@ impl EqParams {
 
 fn sanitize_db(db: f32) -> f32 {
     if db.is_finite() {
-        db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+        let clamped = db.clamp(EQ_MIN_DB, EQ_MAX_DB);
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
@@ -113,16 +114,17 @@ impl Biquad {
     }
 
     // RBJ Audio EQ Cookbook peaking EQ with Q = sqrt(2) (one octave bandwidth).
-    fn set_peaking(&mut self, sample_rate: u32, freq_hz: f32, gain_db: f32) {
+    // Returns true when the band requires biquad processing, false for identity.
+    fn set_peaking(&mut self, sample_rate: u32, freq_hz: f32, gain_db: f32) -> bool {
         if sample_rate == 0 || !gain_db.is_finite() || gain_db.abs() < 1e-4 {
             self.set_identity();
-            return;
+            return false;
         }
         let fs = f64::from(sample_rate);
         let f0 = f64::from(freq_hz);
         if f0 <= 0.0 || f0 >= 0.49 * fs {
             self.set_identity();
-            return;
+            return false;
         }
         let a = 10_f64.powf(f64::from(gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB)) / 40.0);
         let w0 = std::f64::consts::TAU * f0 / fs;
@@ -135,6 +137,7 @@ impl Biquad {
         self.b2 = (1.0 - alpha * a) / a0;
         self.a1 = (-2.0 * cos_w0) / a0;
         self.a2 = (1.0 - alpha / a) / a0;
+        true
     }
 
     fn process_stereo(&mut self, left: f64, right: f64) -> (f64, f64) {
@@ -152,34 +155,50 @@ impl Biquad {
 
 pub(crate) struct Equalizer {
     sample_rate: u32,
+    computed_sample_rate: u32,
     fade_frames: u32,
     enabled: bool,
     preamp_db: f32,
+    computed_preamp_db: f32,
     preamp_gain: f64,
     bands_db: [f32; EQ_BANDS],
+    computed_bands_db: [f32; EQ_BANDS],
+    band_active: [bool; EQ_BANDS],
+    active_indices: [u8; EQ_BANDS],
+    active_count: usize,
     bands: [Biquad; EQ_BANDS],
     last_generation: u64,
     wet: f64,
     fade_remaining: u32,
     fade_step: f64,
     has_processed: bool,
+    #[cfg(test)]
+    last_recomputed: usize,
 }
 
 impl Equalizer {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
+            computed_sample_rate: sample_rate,
             fade_frames: fade_frames(sample_rate),
             enabled: false,
             preamp_db: 0.0,
+            computed_preamp_db: 0.0,
             preamp_gain: 1.0,
             bands_db: [0.0; EQ_BANDS],
+            computed_bands_db: [0.0; EQ_BANDS],
+            band_active: [false; EQ_BANDS],
+            active_indices: [0; EQ_BANDS],
+            active_count: 0,
             bands: [Biquad::identity(); EQ_BANDS],
             last_generation: 0,
             wet: 0.0,
             fade_remaining: 0,
             fade_step: 0.0,
             has_processed: false,
+            #[cfg(test)]
+            last_recomputed: 0,
         }
     }
 
@@ -240,15 +259,62 @@ impl Equalizer {
     }
 
     fn recalculate(&mut self) {
-        self.preamp_gain = 10_f64.powf(f64::from(self.preamp_db) / 20.0);
-        for ((band, &freq), &gain) in self
-            .bands
-            .iter_mut()
-            .zip(&EQ_FREQUENCIES_HZ)
-            .zip(&self.bands_db)
-        {
-            band.set_peaking(self.sample_rate, freq, gain);
+        let rate_changed = self.sample_rate != self.computed_sample_rate;
+        if rate_changed || self.preamp_db.to_bits() != self.computed_preamp_db.to_bits() {
+            self.preamp_gain = if self.preamp_db == 0.0 {
+                1.0
+            } else {
+                10_f64.powf(f64::from(self.preamp_db) / 20.0)
+            };
+            self.computed_preamp_db = self.preamp_db;
         }
+        #[cfg(test)]
+        let mut recomputed = 0_usize;
+        for i in 0..EQ_BANDS {
+            if rate_changed || self.bands_db[i].to_bits() != self.computed_bands_db[i].to_bits() {
+                let active = self.bands[i].set_peaking(
+                    self.sample_rate,
+                    EQ_FREQUENCIES_HZ[i],
+                    self.bands_db[i],
+                );
+                if !active {
+                    self.bands[i].reset_state();
+                }
+                self.band_active[i] = active;
+                self.computed_bands_db[i] = self.bands_db[i];
+                #[cfg(test)]
+                {
+                    recomputed += 1;
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_recomputed = recomputed;
+        }
+        self.computed_sample_rate = self.sample_rate;
+        let mut count = 0;
+        for (i, &is_active) in self.band_active.iter().enumerate() {
+            if is_active {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "EQ_BANDS is 10, fits in u8"
+                )]
+                {
+                    self.active_indices[count] = i as u8;
+                }
+                count += 1;
+            }
+        }
+        self.active_count = count;
+    }
+
+    pub fn is_settled_bypass(&self) -> bool {
+        !self.enabled && self.fade_remaining == 0
+    }
+
+    pub fn mark_processed(&mut self) {
+        self.has_processed = true;
     }
 
     #[cfg(test)]
@@ -273,8 +339,10 @@ impl Equalizer {
         };
         let mut left = dry_l * self.preamp_gain;
         let mut right = dry_r * self.preamp_gain;
-        for band in &mut self.bands {
-            (left, right) = band.process_stereo(left, right);
+        for &idx in &self.active_indices[..self.active_count] {
+            if let Some(band) = self.bands.get_mut(usize::from(idx)) {
+                (left, right) = band.process_stereo(left, right);
+            }
         }
         let wet_l = soft_clip(left);
         let wet_r = soft_clip(right);
@@ -500,6 +568,129 @@ mod tests {
             let [l, r] = eq.process_frame(bad);
             assert!(l.is_finite() && (-1.0..=1.0).contains(&l), "l={l}");
             assert!(r.is_finite() && (-1.0..=1.0).contains(&r), "r={r}");
+        }
+    }
+
+    #[test]
+    fn active_band_compaction_and_dirty_check_skip_unchanged_and_flat_bands() {
+        let params = EqParams::new();
+        let mut settings = EqSettings {
+            enabled: true,
+            ..EqSettings::default()
+        };
+        settings.bands_db[1] = 4.0;
+        settings.bands_db[5] = -3.0;
+        settings.bands_db[9] = 2.0; // 16 kHz: active at 48 kHz, above Nyquist at 8 kHz.
+
+        let mut eq = Equalizer::new(48_000);
+        params.store(&settings);
+        eq.sync(&params);
+        assert_eq!(eq.active_count, 3);
+        assert_eq!(&eq.active_indices[..eq.active_count], &[1, 5, 9]);
+        assert_eq!(eq.last_recomputed, 3);
+
+        // Moving one slider recomputes only that band.
+        settings.bands_db[5] = 6.0;
+        params.store(&settings);
+        eq.sync(&params);
+        assert_eq!(eq.last_recomputed, 1);
+        assert_eq!(eq.active_count, 3);
+
+        // Toggling enabled alone recomputes zero bands.
+        settings.enabled = false;
+        params.store(&settings);
+        eq.sync(&params);
+        assert_eq!(eq.last_recomputed, 0);
+
+        // Returning a band to 0.0 compacts it out and resets its state.
+        settings.enabled = true;
+        settings.bands_db[1] = 0.0;
+        params.store(&settings);
+        eq.sync(&params);
+        assert_eq!(eq.last_recomputed, 1);
+        assert_eq!(eq.active_count, 2);
+        assert_eq!(&eq.active_indices[..eq.active_count], &[5, 9]);
+
+        // Sample-rate change recomputes all 10 bands and drops 16 kHz at 8 kHz.
+        eq.set_sample_rate(8_000);
+        assert_eq!(eq.last_recomputed, EQ_BANDS);
+        assert_eq!(eq.active_count, 1);
+        assert_eq!(&eq.active_indices[..eq.active_count], &[5]);
+    }
+
+    #[test]
+    fn bench_eq_3_active_vs_10_active_bands() {
+        use std::time::Instant;
+
+        #[cfg(debug_assertions)]
+        const FRAMES: usize = 8_000;
+        #[cfg(not(debug_assertions))]
+        const FRAMES: usize = 480_000;
+        #[cfg(debug_assertions)]
+        const SYNCS: usize = 200;
+        #[cfg(not(debug_assertions))]
+        const SYNCS: usize = 20_000;
+
+        let params = EqParams::new();
+        let mut settings_3 = EqSettings {
+            enabled: true,
+            ..EqSettings::default()
+        };
+        settings_3.bands_db[1] = 4.0;
+        settings_3.bands_db[5] = -3.0;
+        settings_3.bands_db[8] = 2.5;
+        let settings_10 = EqSettings {
+            enabled: true,
+            bands_db: [3.0; EQ_BANDS],
+            ..EqSettings::default()
+        };
+
+        let mut eq = Equalizer::new(48_000);
+        params.store(&settings_3);
+        eq.sync(&params);
+        let start_3 = Instant::now();
+        let mut acc_3 = [0.0_f32; 2];
+        for n in 0..FRAMES {
+            let s = ((n % 64) as f32 - 32.0) * 0.01;
+            acc_3 = eq.process_frame(std::hint::black_box([s, -s]));
+        }
+        let elapsed_3 = start_3.elapsed();
+        assert!(acc_3[0].is_finite() && acc_3[1].is_finite());
+
+        eq.reset_state();
+        params.store(&settings_10);
+        eq.sync(&params);
+        let start_10 = Instant::now();
+        let mut acc_10 = [0.0_f32; 2];
+        for n in 0..FRAMES {
+            let s = ((n % 64) as f32 - 32.0) * 0.01;
+            acc_10 = eq.process_frame(std::hint::black_box([s, -s]));
+        }
+        let elapsed_10 = start_10.elapsed();
+        assert!(acc_10[0].is_finite() && acc_10[1].is_finite());
+
+        let mut drag = settings_10;
+        let start_sync = Instant::now();
+        for i in 0..SYNCS {
+            #[allow(clippy::cast_precision_loss)]
+            let db = -12.0 + ((i % 49) as f32) * 0.5;
+            drag.bands_db[5] = db;
+            params.store(&drag);
+            eq.sync(&params);
+        }
+        let elapsed_sync = start_sync.elapsed();
+
+        #[allow(clippy::cast_precision_loss)]
+        {
+            eprintln!(
+                "EQ bench ({FRAMES} frames): 3-band {:.3} ms ({:.1} ns/frame), 10-band {:.3} ms ({:.1} ns/frame), 1-band sync ({SYNCS}) {:.3} ms ({:.1} ns/sync)",
+                elapsed_3.as_secs_f64() * 1000.0,
+                elapsed_3.as_secs_f64() * 1e9 / FRAMES as f64,
+                elapsed_10.as_secs_f64() * 1000.0,
+                elapsed_10.as_secs_f64() * 1e9 / FRAMES as f64,
+                elapsed_sync.as_secs_f64() * 1000.0,
+                elapsed_sync.as_secs_f64() * 1e9 / SYNCS as f64,
+            );
         }
     }
 }

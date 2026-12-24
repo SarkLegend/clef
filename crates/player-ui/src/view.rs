@@ -1,22 +1,25 @@
-use std::{fmt::Write, path::Path, time::Duration};
+use std::{borrow::Cow, fmt::Write, path::Path, time::Duration};
 
 use iced::{
-    Center, Color, ContentFit, Element, Fill, Font, Length, Right, Shadow, Theme, border, color,
-    font,
+    Center, Color, ContentFit, Element, Fill, Font, Length, Right, Shadow, Theme,
+    advanced::text::IntoFragment,
+    border, color, font,
     widget::{
-        Space, button, column, container, pick_list, row, scrollable, slider, text, text_input,
-        toggler, tooltip, vertical_slider,
+        Space, button, column, container, pick_list, row, scrollable, slider, stack, text,
+        text_input, toggler, tooltip, vertical_slider,
     },
 };
-use player_core::{EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, RepeatMode};
+use player_core::{
+    EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, QueueEntryKind, RepeatMode, ReplayGainMode,
+};
 
 use crate::{
     FILTER, Message, Player, TITLE, TRACKS,
     icons::{
-        ADD, DISMISS, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, REPEAT, SHUFFLE, VOLUME, icon, logo,
-        record,
+        ADD, DISMISS, DOWN, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, QUEUE, REPEAT, SHUFFLE, UP,
+        VOLUME, icon, logo, record,
     },
-    library::{format, name},
+    library::{format, name_cow},
     lists,
 };
 
@@ -36,6 +39,40 @@ pub(crate) const STRONG: Font = Font {
 const BAND_LABELS: [&str; 10] = [
     "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
+const DB_LABELS: [&str; 49] = [
+    "-12.0", "-11.5", "-11.0", "-10.5", "-10.0", "-9.5", "-9.0", "-8.5", "-8.0", "-7.5", "-7.0",
+    "-6.5", "-6.0", "-5.5", "-5.0", "-4.5", "-4.0", "-3.5", "-3.0", "-2.5", "-2.0", "-1.5", "-1.0",
+    "-0.5", "0.0", "+0.5", "+1.0", "+1.5", "+2.0", "+2.5", "+3.0", "+3.5", "+4.0", "+4.5", "+5.0",
+    "+5.5", "+6.0", "+6.5", "+7.0", "+7.5", "+8.0", "+8.5", "+9.0", "+9.5", "+10.0", "+10.5",
+    "+11.0", "+11.5", "+12.0",
+];
+const PERCENT_LABELS: [&str; 101] = [
+    "0%", "1%", "2%", "3%", "4%", "5%", "6%", "7%", "8%", "9%", "10%", "11%", "12%", "13%", "14%",
+    "15%", "16%", "17%", "18%", "19%", "20%", "21%", "22%", "23%", "24%", "25%", "26%", "27%",
+    "28%", "29%", "30%", "31%", "32%", "33%", "34%", "35%", "36%", "37%", "38%", "39%", "40%",
+    "41%", "42%", "43%", "44%", "45%", "46%", "47%", "48%", "49%", "50%", "51%", "52%", "53%",
+    "54%", "55%", "56%", "57%", "58%", "59%", "60%", "61%", "62%", "63%", "64%", "65%", "66%",
+    "67%", "68%", "69%", "70%", "71%", "72%", "73%", "74%", "75%", "76%", "77%", "78%", "79%",
+    "80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%", "90%", "91%", "92%",
+    "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
+];
+#[cfg(target_os = "macos")]
+const HINT_OPEN: &str = "Cmd + O";
+#[cfg(not(target_os = "macos"))]
+const HINT_OPEN: &str = "Ctrl + O";
+#[cfg(target_os = "macos")]
+const HINT_FILTER: &str = "Cmd + F";
+#[cfg(not(target_os = "macos"))]
+const HINT_FILTER: &str = "Ctrl + F";
+#[cfg(target_os = "macos")]
+const HINT_EQ: &str = "Cmd + E";
+#[cfg(not(target_os = "macos"))]
+const HINT_EQ: &str = "Ctrl + E";
+#[cfg(target_os = "macos")]
+const HINT_QUEUE: &str = "Cmd + U";
+#[cfg(not(target_os = "macos"))]
+const HINT_QUEUE: &str = "Ctrl + U";
+const QUEUE_DRAWER_LIMIT: usize = 100;
 
 type Item<'a> = Element<'a, Message>;
 
@@ -71,14 +108,14 @@ fn control(active: bool, primary: bool) -> impl Fn(&Theme, button::Status) -> bu
 }
 
 fn line<'a>(
-    label: impl Into<String>,
+    label: impl IntoFragment<'a>,
     size: u32,
     color: Color,
     font: Font,
     width: Length,
 ) -> Item<'a> {
     container(
-        text(label.into())
+        text(label)
             .size(size)
             .color(color)
             .font(font)
@@ -115,7 +152,7 @@ fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     style
 }
 
-fn badge(label: String, active: bool) -> Item<'static> {
+fn badge<'a>(label: impl IntoFragment<'a>, active: bool) -> Item<'a> {
     container(
         text(label)
             .size(11)
@@ -177,17 +214,25 @@ fn sidebar(player: &Player) -> Item<'_> {
             style.selection = color!(0x31_5e_56);
             style
         });
-    let modifier = if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Ctrl"
-    };
-    let hint = |label: &'static str, key: &str| {
+    let hint = |label: &'static str, key: &'static str| {
         row![
             text(label).width(Fill).size(12).color(MUTED),
-            text(format!("{modifier} + {key}")).size(12).color(MUTED)
+            text(key).size(12).color(MUTED)
         ]
     };
+    let playlist_actions = row![
+        button(container(text("Load M3U").size(12).font(STRONG)).center_x(Fill))
+            .width(Fill)
+            .padding([6, 8])
+            .style(control(false, false))
+            .on_press(Message::OpenPlaylist),
+        button(container(text("Save M3U").size(12).font(STRONG)).center_x(Fill))
+            .width(Fill)
+            .padding([6, 8])
+            .style(control(false, false))
+            .on_press_maybe((!player.library.rows.is_empty()).then_some(Message::SavePlaylist)),
+    ]
+    .spacing(6);
     container(
         column![
             row![logo(28), text(TITLE).font(STRONG).size(21)]
@@ -195,6 +240,7 @@ fn sidebar(player: &Player) -> Item<'_> {
                 .align_y(Center),
             Space::new().height(2),
             open_folder(),
+            playlist_actions,
             filter,
             Space::new().height(7),
             text(if player.library.scanning {
@@ -207,9 +253,10 @@ fn sidebar(player: &Player) -> Item<'_> {
             .color(MUTED),
             folders,
             divider(),
-            hint("Open folder", "O"),
-            hint("Filter tracks", "F"),
-            hint("Equalizer", "E"),
+            hint("Open folder", HINT_OPEN),
+            hint("Filter tracks", HINT_FILTER),
+            hint("Equalizer", HINT_EQ),
+            hint("Queue", HINT_QUEUE),
         ]
         .spacing(12),
     )
@@ -226,8 +273,8 @@ fn header(player: &Player) -> Item<'_> {
     let cover = path
         .and_then(|p| player.library.covers.peek(p))
         .and_then(Option::as_ref);
-    let art: Item<'_> = if let Some(handle) = cover {
-        iced::widget::image(handle.clone())
+    let art: Item<'_> = if let Some(cover) = cover {
+        iced::widget::image(cover.handle.clone())
             .width(98)
             .height(98)
             .content_fit(ContentFit::Cover)
@@ -240,27 +287,31 @@ fn header(player: &Player) -> Item<'_> {
             .style(|_| surface(RAISED, 12.0))
             .into()
     };
-    let title = tags
-        .and_then(|tag| tag.title.clone())
-        .or_else(|| path.map(|p| name(p)))
-        .unwrap_or_else(|| "Nothing playing".into());
-    let byline = tags
-        .map(|tag| {
-            [&tag.artist, &tag.album]
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("   /   ")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
+    let title: Cow<'_, str> = tags.and_then(|tag| tag.title.as_deref()).map_or_else(
+        || path.map_or(Cow::Borrowed("Nothing playing"), |p| name_cow(p)),
+        Cow::Borrowed,
+    );
+    let byline: Cow<'_, str> = match tags.and_then(|tag| match (&tag.artist, &tag.album) {
+        (Some(artist), Some(album)) => {
+            let mut s = String::with_capacity(artist.len() + 7 + album.len());
+            s.push_str(artist);
+            s.push_str("   /   ");
+            s.push_str(album);
+            Some(Cow::Owned(s))
+        }
+        (Some(artist), None) => Some(Cow::Borrowed(artist.as_str())),
+        (None, Some(album)) => Some(Cow::Borrowed(album.as_str())),
+        (None, None) => None,
+    }) {
+        Some(text) if !text.is_empty() => text,
+        _ => {
             if path.is_none() {
-                "Double-click a track or press Enter to play".into()
+                Cow::Borrowed("Double-click a track or press Enter to play")
             } else {
-                "Unknown artist".into()
+                Cow::Borrowed("Unknown artist")
             }
-        });
+        }
+    };
     let label = match player.playback {
         PlaybackState::Paused => "PAUSED",
         PlaybackState::Stopped if path.is_some() => "READY",
@@ -274,12 +325,16 @@ fn header(player: &Player) -> Item<'_> {
     .spacing(5)
     .width(Fill);
     if let Some(path) = path {
-        let mut info = tags
-            .and_then(|m| m.codec.clone())
-            .unwrap_or_else(|| format(path));
-        if let Some(rate) = tags.and_then(|m| m.sample_rate_hz) {
-            let _ = write!(info, "  ·  {} kHz", f64::from(rate) / 1000.0);
-        }
+        let codec = tags
+            .and_then(|m| m.codec.as_deref())
+            .map_or_else(|| format(path), Cow::Borrowed);
+        let info: Cow<'_, str> = if let Some(rate) = tags.and_then(|m| m.sample_rate_hz) {
+            let mut s = codec.into_owned();
+            let _ = write!(s, "  ·  {} kHz", f64::from(rate) / 1000.0);
+            Cow::Owned(s)
+        } else {
+            codec
+        };
         details = details.push(badge(info, true));
     }
     container(row![art, details].align_y(Center).spacing(20))
@@ -289,29 +344,38 @@ fn header(player: &Player) -> Item<'_> {
         .into()
 }
 
-pub(crate) fn time(duration: Duration) -> String {
+pub(crate) fn write_time(buf: &mut String, duration: Duration) {
     let seconds = duration.as_secs();
     if seconds >= 3600 {
-        format!(
+        let _ = write!(
+            buf,
             "{}:{:02}:{:02}",
             seconds / 3600,
             seconds / 60 % 60,
             seconds % 60
-        )
+        );
     } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
+        let _ = write!(buf, "{}:{:02}", seconds / 60, seconds % 60);
     }
 }
 
-fn tracks<'a>(player: &'a Player, folder: &Path) -> Item<'a> {
+pub(crate) fn time(duration: Duration) -> String {
+    let mut buf = String::with_capacity(8);
+    write_time(&mut buf, duration);
+    buf
+}
+
+fn tracks<'a>(player: &'a Player, folder: &'a Path) -> Item<'a> {
     let count = player.library.rows.len();
-    let caption = if count == 1 {
-        "1 track".to_owned()
+    let caption: Cow<'_, str> = if player.library.row_count_caption.0 == count {
+        Cow::Borrowed(player.library.row_count_caption.1.as_str())
+    } else if count == 1 {
+        Cow::Borrowed("1 track")
     } else {
-        format!("{count} tracks")
+        Cow::Owned(format!("{count} tracks"))
     };
     let title = row![
-        line(name(folder), 20, TEXT, STRONG, Fill),
+        line(name_cow(folder), 20, TEXT, STRONG, Fill),
         text(caption).size(13).color(MUTED)
     ]
     .align_y(Center)
@@ -327,7 +391,13 @@ fn tracks<'a>(player: &'a Player, folder: &Path) -> Item<'a> {
     .padding([0, 12])
     .spacing(10);
     let body: Item<'a> = if count == 0 {
-        let hint = if player.library.tracks.is_empty() {
+        let hint = if player.library.active_playlist.is_some() {
+            if player.library.tracks.is_empty() {
+                "No playable tracks in this playlist"
+            } else {
+                "No matching tracks"
+            }
+        } else if player.library.tracks.is_empty() {
             "No tracks in this folder"
         } else {
             "No matching tracks"
@@ -352,12 +422,14 @@ fn tracks<'a>(player: &'a Player, folder: &Path) -> Item<'a> {
 }
 
 fn main_panel(player: &Player) -> Item<'_> {
-    let content: Item<'_> = if let Some(folder) = player
-        .state
-        .selected_folder
-        .as_deref()
-        .filter(|_| player.library.root.is_some())
-    {
+    let active_heading = player.library.active_playlist.as_deref().or_else(|| {
+        player
+            .state
+            .selected_folder
+            .as_deref()
+            .filter(|_| player.library.root.is_some())
+    });
+    let content: Item<'_> = if let Some(folder) = active_heading {
         column![header(player), tracks(player, folder)]
             .spacing(24)
             .height(Fill)
@@ -522,13 +594,42 @@ fn eq_menu_style(_theme: &Theme) -> iced::widget::overlay::menu::Style {
     }
 }
 
-fn db_label(db: f32) -> String {
+pub(crate) fn db_label(db: f32) -> Cow<'static, str> {
     let value = if db.abs() < 0.05 { 0.0 } else { db };
-    if value > 0.0 {
-        format!("+{value:.1}")
-    } else {
-        format!("{value:.1}")
+    if (-12.0..=12.0).contains(&value) {
+        let doubled = value * 2.0;
+        if (doubled - doubled.round()).abs() < 1e-3 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Value is clamped to -12.0..=12.0 in 0.5 dB steps (0..=48)"
+            )]
+            let idx = (doubled.round() + 24.0) as usize;
+            if let Some(&label) = DB_LABELS.get(idx) {
+                return Cow::Borrowed(label);
+            }
+        }
     }
+    if value > 0.0 {
+        Cow::Owned(format!("+{value:.1}"))
+    } else {
+        Cow::Owned(format!("{value:.1}"))
+    }
+}
+
+pub(crate) fn percent_label(gain: f32) -> &'static str {
+    let clamped = if gain.is_finite() {
+        (gain * 100.0).round().clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Percentage is clamped to 0..=100"
+    )]
+    let idx = clamped as usize;
+    PERCENT_LABELS.get(idx).copied().unwrap_or("0%")
 }
 
 fn eq_column<'a>(
@@ -654,10 +755,22 @@ fn bottom(player: &Player) -> Item<'_> {
         .width(Fill)
         .into()
     };
+    let pos_secs = position.as_secs();
+    let pos_text: Cow<'_, str> = if player.pos_label.0 == pos_secs {
+        Cow::Borrowed(player.pos_label.1.as_str())
+    } else {
+        Cow::Owned(time(position))
+    };
+    let dur_secs = duration.as_secs();
+    let dur_text: Cow<'_, str> = if player.dur_label.0 == dur_secs {
+        Cow::Borrowed(player.dur_label.1.as_str())
+    } else {
+        Cow::Owned(time(duration))
+    };
     let timeline = row![
-        text(time(position)).size(13).color(MUTED),
+        text(pos_text).size(13).color(MUTED),
         seek,
-        text(time(duration)).size(13).color(MUTED)
+        text(dur_text).size(13).color(MUTED)
     ]
     .spacing(12)
     .align_y(Center)
@@ -684,7 +797,7 @@ fn bottom(player: &Player) -> Item<'_> {
             .width(96)
             .step(0.01_f32)
             .style(rail),
-        text(format!("{:.0}%", gain * 100.0))
+        text(percent_label(gain))
             .width(36)
             .align_x(Right)
             .size(12)
@@ -718,10 +831,71 @@ fn bottom(player: &Player) -> Item<'_> {
     )
     .style(|_| surface(RAISED, 5.0))
     .padding(6);
+    let up_next_count = player.queue.up_next_len();
+    let queue_active = player.queue_open || up_next_count > 0;
+    let queue_label: Cow<'static, str> = if up_next_count > 0 {
+        Cow::Owned(format!("Queue · {up_next_count}"))
+    } else {
+        Cow::Borrowed("Queue")
+    };
+    let queue_button = tooltip(
+        button(
+            row![
+                icon(&QUEUE, 16, if queue_active { MINT } else { MUTED }),
+                text(queue_label)
+                    .size(12)
+                    .font(STRONG)
+                    .color(if queue_active { MINT } else { MUTED })
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([6, 10])
+        .style(control(queue_active, false))
+        .on_press(Message::ToggleQueue),
+        text(if player.queue_open {
+            "Hide queue"
+        } else {
+            "Show queue"
+        })
+        .size(12),
+        tooltip::Position::Top,
+    )
+    .style(|_| surface(RAISED, 5.0))
+    .padding(6);
+    let rg_mode = player.state.replay_gain;
+    let rg_active = rg_mode != ReplayGainMode::Off;
+    let (rg_short, rg_tip) = match rg_mode {
+        ReplayGainMode::Off => ("RG", "ReplayGain: Off"),
+        ReplayGainMode::Track => ("RG T", "ReplayGain: Track"),
+        ReplayGainMode::Album => ("RG A", "ReplayGain: Album"),
+    };
+    let rg_button = tooltip(
+        button(
+            text(rg_short)
+                .size(12)
+                .font(STRONG)
+                .color(if rg_active { MINT } else { MUTED }),
+        )
+        .padding([6, 9])
+        .style(control(rg_active, false))
+        .on_press(Message::CycleReplayGain),
+        text(rg_tip).size(12),
+        tooltip::Position::Top,
+    )
+    .style(|_| surface(RAISED, 5.0))
+    .padding(6);
     container(
-        row![controls, timeline, volume, eq_button]
-            .align_y(Center)
-            .spacing(20),
+        row![
+            controls,
+            timeline,
+            volume,
+            rg_button,
+            queue_button,
+            eq_button
+        ]
+        .align_y(Center)
+        .spacing(12),
     )
     .padding([17, 24])
     .width(Fill)
@@ -729,15 +903,147 @@ fn bottom(player: &Player) -> Item<'_> {
     .into()
 }
 
+fn queue_drawer(player: &Player) -> Item<'_> {
+    let total = player.queue.upcoming_len();
+    let header = row![
+        text("Queue").font(STRONG).size(14).color(TEXT),
+        badge(total.to_string(), total > 0),
+        Space::new().width(Fill),
+        button(text("Clear").size(12))
+            .padding([4, 8])
+            .style(control(false, false))
+            .on_press_maybe((total > 0).then_some(Message::QueueClear)),
+        button(icon(&DISMISS, 15, MUTED))
+            .padding(4)
+            .style(control(false, false))
+            .on_press(Message::ToggleQueue),
+    ]
+    .spacing(8)
+    .align_y(Center);
+
+    let body: Item<'_> = if total == 0 {
+        let hint = match player.state.repeat {
+            RepeatMode::One => "Repeating current track",
+            RepeatMode::All if !player.library.rows.is_empty() => {
+                "End of list. Repeats from start."
+            }
+            _ => "No upcoming tracks. Right-click a track for Play Next.",
+        };
+        container(text(hint).size(13).color(MUTED))
+            .center_x(Fill)
+            .center_y(Fill)
+            .padding(12)
+            .into()
+    } else {
+        let items = player.queue.upcoming_take(QUEUE_DRAWER_LIMIT);
+        let mut list = column![].spacing(4);
+        for (idx, entry) in items.into_iter().enumerate() {
+            let tag = player.library.tags.get(&entry.path);
+            let title: Cow<'_, str> = tag.and_then(|meta| meta.title.as_deref()).map_or_else(
+                || name_cow(&entry.path).into_owned().into(),
+                |s| s.to_owned().into(),
+            );
+            let mut label_col = column![line(title, 13, TEXT, STRONG, Fill)].spacing(1);
+            if let Some(artist) = tag.and_then(|meta| meta.artist.as_deref()) {
+                label_col = label_col.push(line(artist.to_owned(), 11, MUTED, Font::DEFAULT, Fill));
+            }
+            let mut title_row = row![].spacing(6).align_y(Center).width(Fill);
+            if entry.kind == QueueEntryKind::UpNext {
+                title_row = title_row.push(badge("NEXT", true));
+            }
+            title_row = title_row.push(label_col);
+            let play_btn = button(title_row)
+                .width(Fill)
+                .padding([5, 6])
+                .style(control(false, false))
+                .on_press(Message::QueuePlay(idx));
+            let up_btn = button(icon(&UP, 13, if idx > 0 { MUTED } else { DIM }))
+                .padding(3)
+                .style(control(false, false))
+                .on_press_maybe(idx.checked_sub(1).map(|prev| Message::QueueMove(idx, prev)));
+            let down_btn = button(icon(&DOWN, 13, if idx + 1 < total { MUTED } else { DIM }))
+                .padding(3)
+                .style(control(false, false))
+                .on_press_maybe((idx + 1 < total).then_some(Message::QueueMove(idx, idx + 1)));
+            let remove_btn = button(icon(&DISMISS, 13, MUTED))
+                .padding(3)
+                .style(control(false, false))
+                .on_press(Message::QueueRemove(idx));
+            list = list.push(
+                row![play_btn, up_btn, down_btn, remove_btn]
+                    .spacing(2)
+                    .align_y(Center),
+            );
+        }
+        if total > QUEUE_DRAWER_LIMIT {
+            list = list.push(
+                container(
+                    text(format!("+ {} more in queue", total - QUEUE_DRAWER_LIMIT))
+                        .size(12)
+                        .color(MUTED),
+                )
+                .padding([6, 6]),
+            );
+        }
+        scrollable(list)
+            .direction(vertical())
+            .style(scrollbar)
+            .height(Fill)
+            .into()
+    };
+
+    container(column![header, divider(), body].spacing(10))
+        .width(292)
+        .height(Fill)
+        .padding([18, 14])
+        .style(|_| surface(PANEL, 0.0))
+        .into()
+}
+
 pub fn view(player: &Player) -> Item<'_> {
-    let mut layout = column![row![sidebar(player), main_panel(player)].height(Fill)];
+    let mut main_row = row![sidebar(player), main_panel(player)].height(Fill);
+    if player.queue_open {
+        main_row = main_row
+            .push(
+                container(Space::new())
+                    .width(1)
+                    .height(Fill)
+                    .style(|_| surface(LINE, 0.0)),
+            )
+            .push(queue_drawer(player));
+    }
+    let mut layout = column![main_row];
     if player.eq_open {
         layout = layout.push(divider()).push(eq_drawer(player));
     }
     layout = layout.push(divider()).push(bottom(player));
-    container(layout)
+    let base: Item<'_> = container(layout)
         .width(Fill)
         .height(Fill)
         .style(|_| surface(BASE, 0.0))
-        .into()
+        .into();
+    if player.drag_hover {
+        let overlay = container(
+            container(
+                text("Drop audio file, playlist, or folder to open")
+                    .size(16)
+                    .font(STRONG)
+                    .color(MINT),
+            )
+            .padding([14, 24])
+            .style(|_| {
+                container::background(PANEL)
+                    .border(border::rounded(10).width(1).color(MINT))
+                    .color(TEXT)
+            }),
+        )
+        .center_x(Fill)
+        .center_y(Fill)
+        .width(Fill)
+        .height(Fill)
+        .style(|_| container::background(Color::from_rgba(0.07, 0.08, 0.09, 0.65)));
+        stack![base, overlay].into()
+    } else {
+        base
+    }
 }

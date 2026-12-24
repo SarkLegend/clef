@@ -1,17 +1,23 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     io::Cursor,
     num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use iced::{Task, widget::image::Handle};
-use image::{ImageReader, Limits};
+use image::{ImageFormat, ImageReader, Limits};
 use lru::LruCache;
 use player_core::{
-    Folder, FolderScanner, ListedTrack, MetadataCache, PlaybackState, QueueManager, TrackMetadata,
+    FileStamp, Folder, FolderScanner, ListedTrack, MetadataCache, PlaybackState, Playlist,
+    QueueManager, TagCache, TrackMetadata, is_playlist_path,
 };
 
 use crate::{Message, Player, UiError, worker};
@@ -24,9 +30,18 @@ fn cover_count() -> NonZeroUsize {
     NonZeroUsize::new(24).unwrap_or(NonZeroUsize::MIN)
 }
 
+struct FolderNode {
+    path: Arc<Path>,
+    name: Arc<str>,
+    depth: u32,
+    track_count: usize,
+    has_children: bool,
+    subtree_end: usize,
+}
+
 pub struct VisibleFolder {
-    pub path: PathBuf,
-    pub name: String,
+    pub path: Arc<Path>,
+    pub name: Arc<str>,
     pub depth: u32,
     pub track_count: usize,
     pub has_children: bool,
@@ -35,12 +50,16 @@ pub struct VisibleFolder {
 
 #[derive(Clone)]
 pub struct Listing {
-    root: Arc<Folder>,
+    root: Option<Arc<Folder>>,
     selected: PathBuf,
+    playlist: Option<PathBuf>,
+    missing_entries: usize,
     tracks: Vec<ListedTrack>,
     rows: Vec<usize>,
     queued_rows: Vec<usize>,
     paths: Vec<PathBuf>,
+    cached_tags: Vec<TrackMetadata>,
+    stamps: Option<Arc<HashMap<PathBuf, FileStamp>>>,
 }
 
 impl Listing {
@@ -51,11 +70,97 @@ impl Listing {
         let (queued_rows, paths) = queue_entries(&tracks, &rows);
         Self {
             selected: folder.path.clone(),
+            playlist: None,
+            missing_entries: 0,
             tracks,
             rows,
             queued_rows,
             paths,
-            root,
+            cached_tags: Vec::new(),
+            stamps: None,
+            root: Some(root),
+        }
+    }
+
+    fn from_scan(
+        root: Arc<Folder>,
+        selected: Option<&Path>,
+        stamps: Arc<HashMap<PathBuf, FileStamp>>,
+        cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+    ) -> Self {
+        let mut listing = Self::new(root, selected);
+        if let Some((slot, dir)) = cache_ctx
+            && let Ok(mut guard) = slot.lock()
+        {
+            let cache = guard.get_or_insert_with(|| TagCache::load_from(dir));
+            for track in &listing.tracks {
+                if let Some(&stamp) = stamps.get(&track.path)
+                    && let Some(meta) = cache.get(&track.path, stamp)
+                {
+                    listing.cached_tags.push(meta.clone());
+                }
+            }
+        }
+        listing.stamps = Some(stamps);
+        listing
+    }
+
+    fn from_playlist(
+        playlist: Playlist,
+        cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+    ) -> Self {
+        let base = playlist
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tracks: Vec<ListedTrack> = playlist
+            .entries
+            .into_iter()
+            .filter(|p| browsable(p))
+            .map(|path| {
+                let relative_folder: Arc<str> = path
+                    .parent()
+                    .and_then(|parent| {
+                        parent.strip_prefix(base).ok().map(|rel| {
+                            rel.to_string_lossy()
+                                .replace(std::path::MAIN_SEPARATOR, "/")
+                        })
+                    })
+                    .unwrap_or_default()
+                    .into();
+                ListedTrack {
+                    path,
+                    relative_folder,
+                }
+            })
+            .collect();
+        let rows: Vec<_> = (0..tracks.len()).collect();
+        let (queued_rows, paths) = queue_entries(&tracks, &rows);
+        let mut cached_tags = Vec::new();
+        if let Some((slot, dir)) = cache_ctx
+            && let Ok(mut guard) = slot.lock()
+        {
+            let cache = guard.get_or_insert_with(|| TagCache::load_from(dir));
+            for track in &tracks {
+                if let Some(stamp) = FileStamp::from_path(&track.path)
+                    && let Some(meta) = cache.get(&track.path, stamp)
+                {
+                    cached_tags.push(meta.clone());
+                }
+            }
+        }
+        Self {
+            root: None,
+            selected: playlist.path.clone(),
+            playlist: Some(playlist.path),
+            missing_entries: playlist.missing.len(),
+            tracks,
+            rows,
+            queued_rows,
+            paths,
+            cached_tags,
+            stamps: None,
         }
     }
 }
@@ -68,27 +173,51 @@ fn queue_entries(tracks: &[ListedTrack], rows: &[usize]) -> (Vec<usize>, Vec<Pat
         .unzip()
 }
 
+#[derive(Clone)]
+pub struct CachedCover {
+    pub handle: Handle,
+    pub png: Arc<[u8]>,
+    pub hash: u64,
+}
+
+#[derive(Clone)]
+pub enum ExternalOpen {
+    Folder(Arc<Listing>),
+    Playlist(Arc<Listing>),
+    Track {
+        listing: Arc<Listing>,
+        track: PathBuf,
+    },
+}
+
 pub struct Library {
     pub root: Option<Arc<Folder>>,
+    folder_nodes: Vec<FolderNode>,
     pub visible_folders: Vec<VisibleFolder>,
     pub folders_revision: u64,
+    pub active_playlist: Option<PathBuf>,
     pub tracks: Vec<ListedTrack>,
     pub expanded: HashSet<PathBuf>,
     pub filter: String,
     pub selected: Option<PathBuf>,
     pub rows: Vec<usize>,
+    pub row_count_caption: (usize, String),
     pub list_revision: u64,
     // Both index lists are sorted by source row, so a tag batch can update
     // just the affected slice even when some formats are not playable.
     queued_rows: Vec<usize>,
     pub tags: HashMap<PathBuf, TrackMetadata>,
-    pub covers: LruCache<PathBuf, Option<Handle>>,
+    stamps: Arc<HashMap<PathBuf, FileStamp>>,
+    pub covers: LruCache<PathBuf, Option<CachedCover>>,
     pub scanning: bool,
     pub picking: bool,
     pub loading_cover: bool,
     metadata: Arc<Mutex<MetadataCache>>,
+    pub tag_cache: Arc<Mutex<Option<TagCache>>>,
+    pub tag_cache_dir: Option<PathBuf>,
     pub request: u64,
     generation: u64,
+    pub active_generation: Arc<AtomicU64>,
     ordered: usize,
 }
 
@@ -96,41 +225,65 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             root: None,
+            folder_nodes: Vec::new(),
             visible_folders: Vec::new(),
             folders_revision: 0,
+            active_playlist: None,
             tracks: Vec::new(),
             expanded: HashSet::new(),
             filter: String::new(),
             selected: None,
             rows: Vec::new(),
+            row_count_caption: (0, "0 tracks".to_owned()),
             list_revision: 0,
             queued_rows: Vec::new(),
             tags: HashMap::new(),
+            stamps: Arc::default(),
             covers: LruCache::new(cover_count()),
             scanning: false,
             picking: false,
             loading_cover: false,
             // Only the active cover needs its encoded bytes. Thumbnails have a separate LRU.
             metadata: Arc::new(Mutex::new(MetadataCache::new(NonZeroUsize::MIN))),
+            tag_cache: Arc::new(Mutex::new(None)),
+            tag_cache_dir: None,
             request: 0,
             generation: 0,
+            active_generation: Arc::new(AtomicU64::new(0)),
             ordered: 0,
         }
     }
 }
 
-pub fn name(path: &Path) -> String {
+pub fn name_cow(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
-        .into_owned()
 }
 
-pub fn format(path: &Path) -> String {
-    path.extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_uppercase()
+pub fn name(path: &Path) -> String {
+    name_cow(path).into_owned()
+}
+
+pub fn format(path: &Path) -> Cow<'static, str> {
+    let Some(ext) = path.extension() else {
+        return Cow::Borrowed("");
+    };
+    if ext.eq_ignore_ascii_case("flac") {
+        Cow::Borrowed("FLAC")
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        Cow::Borrowed("MP3")
+    } else if ext.eq_ignore_ascii_case("wav") {
+        Cow::Borrowed("WAV")
+    } else if ext.eq_ignore_ascii_case("ogg") {
+        Cow::Borrowed("OGG")
+    } else if ext.eq_ignore_ascii_case("m4a") {
+        Cow::Borrowed("M4A")
+    } else if ext.eq_ignore_ascii_case("opus") {
+        Cow::Borrowed("OPUS")
+    } else {
+        Cow::Owned(ext.to_string_lossy().to_ascii_uppercase())
+    }
 }
 
 pub fn playable(path: &Path) -> bool {
@@ -142,13 +295,29 @@ pub fn playable(path: &Path) -> bool {
     })
 }
 
+pub fn browsable(path: &Path) -> bool {
+    playable(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "Thumbnail coordinates fit in 192 pixels and rounded alpha is clamped to 0..=255"
 )]
-pub(super) fn decode_cover(bytes: &[u8]) -> Option<Handle> {
+pub(super) fn decode_cover(bytes: &[u8]) -> Option<CachedCover> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -168,7 +337,13 @@ pub(super) fn decode_cover(bytes: &[u8]) -> Option<Handle> {
         side,
         side,
     );
-    let mut rgba = square.thumbnail_exact(ART_SIZE, ART_SIZE).into_rgba8();
+    let thumb = square.thumbnail_exact(ART_SIZE, ART_SIZE);
+    let mut png = Vec::new();
+    thumb
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
+    let hash = fnv1a64(&png);
+    let mut rgba = thumb.into_rgba8();
     // The tiny-skia backend in Iced 0.14 ignores border_radius on raster
     // images. Bake the antialiased corners into the thumbnail once.
     let radius = ART_SIZE as f32 / 8.0;
@@ -180,11 +355,11 @@ pub(super) fn decode_cover(bytes: &[u8]) -> Option<Handle> {
             pixel[3] = (f32::from(pixel[3]) * coverage).round() as u8;
         }
     }
-    Some(Handle::from_rgba(
-        rgba.width(),
-        rgba.height(),
-        rgba.into_raw(),
-    ))
+    Some(CachedCover {
+        handle: Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()),
+        png: Arc::from(png),
+        hash,
+    })
 }
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
@@ -198,49 +373,141 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 }
 
 impl Library {
+    pub fn sync_row_count_caption(&mut self) {
+        let count = self.rows.len();
+        if self.row_count_caption.0 == count {
+            return;
+        }
+        self.row_count_caption.0 = count;
+        self.row_count_caption.1.clear();
+        if count == 1 {
+            self.row_count_caption.1.push_str("1 track");
+        } else {
+            let _ = write!(self.row_count_caption.1, "{count} tracks");
+        }
+    }
+
+    fn rebuild_folder_nodes(&mut self) {
+        self.folder_nodes.clear();
+        if let Some(root) = self.root.clone() {
+            Self::push_folder_node(&root, 0, &mut self.folder_nodes);
+        }
+    }
+
+    fn push_folder_node(folder: &Folder, depth: u32, out: &mut Vec<FolderNode>) {
+        let index = out.len();
+        out.push(FolderNode {
+            path: Arc::from(folder.path.as_path()),
+            name: Arc::from(name_cow(&folder.path)),
+            depth,
+            track_count: folder.track_count,
+            has_children: !folder.children.is_empty(),
+            subtree_end: index + 1,
+        });
+        for child in &folder.children {
+            Self::push_folder_node(child, depth + 1, out);
+        }
+        out[index].subtree_end = out.len();
+    }
+
     pub fn rebuild_visible_folders(&mut self) {
         self.visible_folders.clear();
-        if let Some(root) = self.root.clone() {
-            Self::push_visible_folder(&root, 0, &self.expanded, &mut self.visible_folders);
+        let mut index = 0;
+        while index < self.folder_nodes.len() {
+            let node = &self.folder_nodes[index];
+            let expanded = self.expanded.contains(node.path.as_ref());
+            self.visible_folders.push(VisibleFolder {
+                path: Arc::clone(&node.path),
+                name: Arc::clone(&node.name),
+                depth: node.depth,
+                track_count: node.track_count,
+                has_children: node.has_children,
+                expanded,
+            });
+            index = if expanded {
+                index + 1
+            } else {
+                node.subtree_end
+            };
         }
         self.folders_revision = self.folders_revision.wrapping_add(1);
     }
 
-    fn push_visible_folder(
-        folder: &Folder,
-        depth: u32,
-        expanded: &HashSet<PathBuf>,
-        out: &mut Vec<VisibleFolder>,
-    ) {
-        let is_expanded = expanded.contains(&folder.path);
-        let has_children = !folder.children.is_empty();
-        out.push(VisibleFolder {
-            path: folder.path.clone(),
-            name: name(&folder.path),
-            depth,
-            track_count: folder.track_count,
-            has_children,
-            expanded: is_expanded,
-        });
-        if is_expanded {
-            for child in &folder.children {
-                Self::push_visible_folder(child, depth + 1, expanded, out);
-            }
+    fn cache_ctx(&self, enabled: bool) -> Option<(Arc<Mutex<Option<TagCache>>>, PathBuf)> {
+        if !enabled {
+            return None;
         }
+        self.tag_cache_dir
+            .clone()
+            .map(|dir| (Arc::clone(&self.tag_cache), dir))
     }
 
-    pub fn scan(&mut self, root: PathBuf, selected: Option<PathBuf>) -> Task<Message> {
+    pub fn scan(
+        &mut self,
+        root: PathBuf,
+        selected: Option<PathBuf>,
+        use_tag_cache: bool,
+    ) -> Task<Message> {
+        let cache_ctx = self.cache_ctx(use_tag_cache);
         self.list(move || {
-            let tree = Arc::new(FolderScanner::scan(&root)?);
-            Ok(Listing::new(tree, selected.as_deref()))
+            if let Some(ctx) = cache_ctx {
+                let (tree, stamps) = FolderScanner::scan_with_stamps(&root)?;
+                Ok(Listing::from_scan(
+                    Arc::new(tree),
+                    selected.as_deref(),
+                    Arc::new(stamps),
+                    Some(&ctx),
+                ))
+            } else {
+                let tree = Arc::new(FolderScanner::scan(&root)?);
+                Ok(Listing::new(tree, selected.as_deref()))
+            }
         })
     }
 
-    pub fn select_folder(&mut self, path: PathBuf) -> Task<Message> {
+    pub fn select_folder(&mut self, path: PathBuf, use_tag_cache: bool) -> Task<Message> {
         let Some(root) = self.root.clone() else {
             return Task::none();
         };
-        self.list(move || Ok(Listing::new(root, Some(&path))))
+        let stamps = Arc::clone(&self.stamps);
+        let cache_ctx = self.cache_ctx(use_tag_cache);
+        self.list(move || {
+            if let Some(ctx) = cache_ctx
+                && !stamps.is_empty()
+            {
+                Ok(Listing::from_scan(root, Some(&path), stamps, Some(&ctx)))
+            } else {
+                Ok(Listing::new(root, Some(&path)))
+            }
+        })
+    }
+
+    pub fn open_playlist(&mut self, path: PathBuf, use_tag_cache: bool) -> Task<Message> {
+        let cache_ctx = self.cache_ctx(use_tag_cache);
+        self.scanning = true;
+        self.request += 1;
+        let request = self.request;
+        worker(
+            move || {
+                let playlist = Playlist::load(&path)?;
+                Ok(ExternalOpen::Playlist(Arc::new(Listing::from_playlist(
+                    playlist,
+                    cache_ctx.as_ref(),
+                ))))
+            },
+            move |result| Message::ExternalOpened(request, result),
+        )
+    }
+
+    pub fn open_external(&mut self, path: PathBuf, use_tag_cache: bool) -> Task<Message> {
+        let cache_ctx = self.cache_ctx(use_tag_cache);
+        self.scanning = true;
+        self.request += 1;
+        let request = self.request;
+        worker(
+            move || open_external_path_with_cache(path, cache_ctx.as_ref()),
+            move |result| Message::ExternalOpened(request, result),
+        )
     }
 
     fn list(
@@ -301,31 +568,60 @@ impl Player {
             }
         };
         // Keep the previous rows and queue together until the new selection is ready.
-        if !self
-            .library
-            .root
-            .as_ref()
-            .is_some_and(|root| Arc::ptr_eq(root, &listing.root))
-        {
-            self.library.expanded.clear();
-            self.library.covers.clear();
-            self.library.tags.clear();
-        } else if self.library.tags.len() > MAX_CACHED_TAGS {
-            self.library
-                .tags
-                .retain(|p, _| Some(p) == self.state.track.as_ref());
+        let is_playlist = listing.playlist.is_some();
+        if is_playlist {
+            self.library.active_playlist = listing.playlist;
+            if listing.missing_entries == 1 {
+                self.error = Some("Loaded playlist (1 missing entry skipped).".into());
+            } else if listing.missing_entries > 1 {
+                self.error = Some(format!(
+                    "Loaded playlist ({} missing entries skipped).",
+                    listing.missing_entries
+                ));
+            } else {
+                self.error = None;
+            }
+        } else if let Some(root) = listing.root {
+            let same_root = self
+                .library
+                .root
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &root));
+            if !same_root {
+                self.library.expanded.clear();
+                self.library.covers.clear();
+                self.library.tags.clear();
+                self.library.stamps = listing.stamps.unwrap_or_default();
+            } else if self.library.tags.len() > MAX_CACHED_TAGS {
+                self.library
+                    .tags
+                    .retain(|p, _| Some(p) == self.state.track.as_ref());
+            }
+            for parent in listing.selected.ancestors() {
+                self.library.expanded.insert(parent.to_owned());
+            }
+            self.library.active_playlist = None;
+            self.state.root_folder = Some(root.path.clone());
+            self.state.selected_folder = Some(listing.selected);
+            self.library.root = Some(root);
+            if !same_root {
+                self.library.rebuild_folder_nodes();
+            }
+            self.library.rebuild_visible_folders();
+        } else {
+            return Task::none();
         }
-        for parent in listing.selected.ancestors() {
-            self.library.expanded.insert(parent.to_owned());
+        for tag in listing.cached_tags {
+            self.library.tags.insert(tag.path.clone(), tag);
         }
-        self.state.root_folder = Some(listing.root.path.clone());
-        self.state.selected_folder = Some(listing.selected);
-        self.library.root = Some(listing.root);
-        self.library.rebuild_visible_folders();
         self.library.generation = request;
+        self.library
+            .active_generation
+            .store(request, Ordering::Release);
         self.library.ordered = 0;
         self.library.tracks = listing.tracks;
         self.library.rows = listing.rows;
+        self.library.sync_row_count_caption();
         self.library.queued_rows = listing.queued_rows;
         self.library.filter.clear();
         self.library.selected = None;
@@ -359,17 +655,23 @@ impl Player {
                 continue;
             }
             let generation = self.library.generation;
+            let active_generation = Arc::clone(&self.library.active_generation);
+            let cache_ctx = self.library.cache_ctx(self.state.tag_cache);
             return worker(
                 move || {
-                    // Unreadable tags leave a usable filename row.
-                    Ok(paths
-                        .into_iter()
-                        .filter_map(|path| TrackMetadata::read(&path).ok())
-                        .collect::<Vec<_>>()
-                        .into())
+                    Ok(read_metadata_batch_cached(
+                        &paths,
+                        generation,
+                        &active_generation,
+                        cache_ctx.as_ref(),
+                    )
+                    .into())
                 },
                 move |result| Message::Tags(generation, offset..end, result),
             );
+        }
+        if self.tag_cache_dirty && self.state.tag_cache && self.library.tag_cache_dir.is_some() {
+            return self.save_tag_cache();
         }
         Task::none()
     }
@@ -395,6 +697,9 @@ impl Player {
                 self.library.tags.insert(tag.path.clone(), tag.clone());
             }
             self.library.list_revision = self.library.list_revision.wrapping_add(1);
+            if self.state.tag_cache && self.library.tag_cache_dir.is_some() {
+                self.tag_cache_dirty = true;
+            }
         }
         let end = batch.end;
         self.order_completed_folders(batch);
@@ -402,6 +707,10 @@ impl Player {
     }
 
     fn order_completed_folders(&mut self, batch: Range<usize>) {
+        // Never reorder an explicit playlist.
+        if self.library.active_playlist.is_some() {
+            return;
+        }
         // Only sort complete folders. Reordering an unread row could skip it
         // or read it twice when an album spans two metadata batches.
         let mut start = batch.start;
@@ -452,6 +761,7 @@ impl Player {
             .queue
             .replace_range(queued.clone(), paths, self.state.track.as_deref());
         library.rows.splice(visible, matches);
+        library.sync_row_count_caption();
         library.queued_rows.splice(queued, playable_rows);
         library.list_revision = library.list_revision.wrapping_add(1);
         if changed {
@@ -485,4 +795,142 @@ impl Player {
             move |result| Message::Cover(path, result),
         )
     }
+}
+
+#[cfg(test)]
+pub(crate) fn open_external_path(path: PathBuf) -> Result<ExternalOpen, UiError> {
+    open_external_path_with_cache(path, None)
+}
+
+pub(crate) fn open_external_path_with_cache(
+    path: PathBuf,
+    cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+) -> Result<ExternalOpen, UiError> {
+    let meta = std::fs::metadata(&path).map_err(|source| {
+        UiError::Core(player_core::CoreError::Io {
+            path: path.clone(),
+            source,
+        })
+    })?;
+    if meta.is_dir() {
+        let listing = if let Some(ctx) = cache_ctx {
+            let (tree, stamps) = FolderScanner::scan_with_stamps(&path)?;
+            Listing::from_scan(Arc::new(tree), None, Arc::new(stamps), Some(ctx))
+        } else {
+            let tree = Arc::new(FolderScanner::scan(&path)?);
+            Listing::new(tree, None)
+        };
+        return Ok(ExternalOpen::Folder(Arc::new(listing)));
+    }
+    if meta.is_file() {
+        if is_playlist_path(&path) {
+            let playlist = Playlist::load(&path)?;
+            return Ok(ExternalOpen::Playlist(Arc::new(Listing::from_playlist(
+                playlist, cache_ctx,
+            ))));
+        }
+        if !browsable(&path) {
+            return Err(UiError::Core(player_core::CoreError::UnsupportedFormat(
+                path,
+            )));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let listing = if let Some(ctx) = cache_ctx {
+            let (tree, stamps) = FolderScanner::scan_with_stamps(parent)?;
+            Listing::from_scan(Arc::new(tree), None, Arc::new(stamps), Some(ctx))
+        } else {
+            let tree = Arc::new(FolderScanner::scan(parent)?);
+            Listing::new(tree, None)
+        };
+        return Ok(ExternalOpen::Track {
+            listing: Arc::new(listing),
+            track: path,
+        });
+    }
+    Err(UiError::Core(player_core::CoreError::UnsupportedFormat(
+        path,
+    )))
+}
+
+#[cfg(test)]
+pub(crate) fn read_metadata_batch(
+    paths: &[PathBuf],
+    generation: u64,
+    active_generation: &AtomicU64,
+) -> Vec<TrackMetadata> {
+    read_metadata_batch_cached(paths, generation, active_generation, None)
+}
+
+pub(crate) fn read_metadata_batch_cached(
+    paths: &[PathBuf],
+    generation: u64,
+    active_generation: &AtomicU64,
+    cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+) -> Vec<TrackMetadata> {
+    if paths.is_empty() || active_generation.load(Ordering::Acquire) != generation {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 4)
+        .min(paths.len());
+    let results = if workers <= 1 {
+        let mut results = Vec::with_capacity(paths.len());
+        for path in paths {
+            if active_generation.load(Ordering::Acquire) != generation {
+                break;
+            }
+            if let Ok(tag) = TrackMetadata::read(path) {
+                results.push(tag);
+            }
+        }
+        results
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let read_slice = || {
+            let mut local = Vec::new();
+            loop {
+                if active_generation.load(Ordering::Acquire) != generation {
+                    break;
+                }
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(idx) else {
+                    break;
+                };
+                // Unreadable tags leave a usable filename row.
+                if let Ok(tag) = TrackMetadata::read(path) {
+                    local.push(tag);
+                }
+            }
+            local
+        };
+
+        let mut results = Vec::with_capacity(paths.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..workers).map(|_| scope.spawn(read_slice)).collect();
+            results.extend(read_slice());
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    results.extend(local);
+                }
+            }
+        });
+        results
+    };
+    if let Some((slot, dir)) = cache_ctx
+        && !results.is_empty()
+        && let Ok(mut guard) = slot.lock()
+    {
+        let cache = guard.get_or_insert_with(|| TagCache::load_from(dir));
+        for tag in &results {
+            if let Some(stamp) = FileStamp::from_path(&tag.path) {
+                cache.insert(stamp, tag.clone());
+            }
+        }
+    }
+    results
 }

@@ -84,11 +84,14 @@ handle!(
     EQ,
     path!("M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 15h4").as_bytes()
 );
+handle!(QUEUE, path!("M4 6h16M4 12h16M4 18h10").as_bytes());
+handle!(UP, path!("M18 15l-6-6-6 6").as_bytes());
+handle!(DOWN, path!("M6 9l6 6 6-6").as_bytes());
 handle!(DISMISS, path!("M6 6l12 12M6 18 18 6").as_bytes());
 handle!(LOGO, LOGO_SVG.as_bytes());
 handle!(RECORD, include_bytes!("record.svg").as_slice());
 
-pub fn icon(handle: &'static LazyLock<svg::Handle>, size: u32, color: Color) -> Svg<'static> {
+pub fn icon<'a>(handle: &'static LazyLock<svg::Handle>, size: u32, color: Color) -> Svg<'a> {
     svg((*handle).clone())
         .width(size)
         .height(size)

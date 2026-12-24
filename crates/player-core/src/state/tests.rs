@@ -1,5 +1,5 @@
 use super::*;
-use crate::{EqPreset, EqSettings, RepeatMode};
+use crate::{EqPreset, EqSettings, RepeatMode, ReplayGainMode};
 use std::{fs, time::Duration};
 use tempfile::tempdir;
 
@@ -18,6 +18,8 @@ fn sample_state() -> PersistedState {
             preamp_db: -1.5,
             bands_db: [4.0, 3.0, 1.5, -1.0, -1.5, 0.5, 2.5, 3.5, 3.5, 2.5],
         },
+        replay_gain: ReplayGainMode::Album,
+        tag_cache: true,
     }
 }
 
@@ -166,6 +168,38 @@ fn legacy_state_without_eq_defaults_to_bypassed_flat() {
     let loaded = PersistedState::load_from(dir.path()).unwrap();
     assert_eq!(loaded.volume, 0.5);
     assert_eq!(loaded.eq, EqSettings::default());
+    assert_eq!(loaded.replay_gain, ReplayGainMode::Off);
+    assert!(loaded.tag_cache);
+
+    let disabled = PersistedState {
+        tag_cache: false,
+        ..loaded
+    };
+    disabled.save_to(dir.path()).unwrap();
+    assert!(!PersistedState::load_from(dir.path()).unwrap().tag_cache);
+}
+
+#[test]
+fn replay_gain_mode_round_trips() {
+    let dir = tempdir().unwrap();
+    for mode in [
+        ReplayGainMode::Off,
+        ReplayGainMode::Track,
+        ReplayGainMode::Album,
+    ] {
+        let state = PersistedState {
+            replay_gain: mode,
+            ..sample_state()
+        };
+        state.save_to(dir.path()).unwrap();
+        assert_eq!(
+            PersistedState::load_from(dir.path()).unwrap().replay_gain,
+            mode
+        );
+    }
+    assert_eq!(ReplayGainMode::Off.next(), ReplayGainMode::Track);
+    assert_eq!(ReplayGainMode::Track.next(), ReplayGainMode::Album);
+    assert_eq!(ReplayGainMode::Album.next(), ReplayGainMode::Off);
 }
 
 #[test]

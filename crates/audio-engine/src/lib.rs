@@ -32,6 +32,8 @@ pub enum AudioCommand {
     Seek(Duration),
     /// Set linear gain between 0.0 and 1.0.
     SetVolume(f32),
+    /// Set linear ReplayGain multiplier between 0.0 and 10.0.
+    SetReplayGain(f32),
     /// Prepare a gapless transition without interrupting the current track.
     PreloadNext(PathBuf),
     /// Discard any preloaded next track without interrupting current playback.
@@ -76,6 +78,8 @@ pub enum AudioError {
     UnsupportedOutput,
     #[error("Volume must be between 0.0 and 1.0, got {0}")]
     InvalidVolume(f32),
+    #[error("ReplayGain multiplier must be between 0.0 and 10.0, got {0}")]
+    InvalidReplayGain(f32),
     #[error("The audio engine has disconnected")]
     Disconnected,
     #[error("The audio command queue is full")]

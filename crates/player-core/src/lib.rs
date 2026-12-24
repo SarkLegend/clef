@@ -2,14 +2,19 @@
 
 mod eq;
 mod metadata;
+mod playlist;
 mod queue;
 mod scanner;
 mod state;
+mod tag_cache;
 
 pub use eq::{EQ_BANDS, EQ_FREQUENCIES_HZ, EQ_MAX_DB, EQ_MIN_DB, EqPreset, EqSettings};
 pub use metadata::{CachedTrack, MetadataCache};
-pub use queue::QueueManager;
+pub use playlist::{Playlist, PlaylistPathMode, is_playlist_path};
+pub use queue::{QueueEntryKind, QueueManager, UpcomingTrack};
 pub use scanner::{Folder, FolderScanner, ListedTrack};
+pub use state::app_data_dir;
+pub use tag_cache::{FileStamp, TagCache};
 
 use std::{
     io,
@@ -21,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Describes a local track without retaining its cover art.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrackMetadata {
     pub path: PathBuf,
     pub title: Option<String>,
@@ -31,6 +36,81 @@ pub struct TrackMetadata {
     pub duration: Option<Duration>,
     pub codec: Option<String>,
     pub sample_rate_hz: Option<u32>,
+    pub replay_gain: ReplayGain,
+}
+
+/// ReplayGain loudness normalization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+impl ReplayGainMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Track,
+            Self::Track => Self::Album,
+            Self::Album => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Track => "Track",
+            Self::Album => "Album",
+        }
+    }
+}
+
+/// Parsed ReplayGain adjustment and peak tags.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReplayGain {
+    pub track_gain_db: Option<f32>,
+    pub track_peak: Option<f32>,
+    pub album_gain_db: Option<f32>,
+    pub album_peak: Option<f32>,
+}
+
+impl ReplayGain {
+    /// Returns the linear gain multiplier for the requested mode, with peak clipping prevention.
+    #[must_use]
+    pub fn linear_gain(self, mode: ReplayGainMode) -> f32 {
+        let (gain_db, peak) = match mode {
+            ReplayGainMode::Off => return 1.0,
+            ReplayGainMode::Track => {
+                if self.track_gain_db.is_some() {
+                    (self.track_gain_db, self.track_peak)
+                } else {
+                    (self.album_gain_db, self.album_peak)
+                }
+            }
+            ReplayGainMode::Album => {
+                if self.album_gain_db.is_some() {
+                    (self.album_gain_db, self.album_peak)
+                } else {
+                    (self.track_gain_db, self.track_peak)
+                }
+            }
+        };
+        let Some(db) = gain_db.filter(|v| v.is_finite()) else {
+            return 1.0;
+        };
+        let mut raw = 10_f32.powf(db.clamp(-60.0, 60.0) / 20.0);
+        if let Some(p) = peak.filter(|v| v.is_finite() && *v > 0.0) {
+            raw = raw.min(1.0 / p);
+        }
+        if raw.is_finite() {
+            raw.clamp(0.0, 10.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -72,6 +152,14 @@ pub struct PersistedState {
     pub repeat: RepeatMode,
     #[serde(default)]
     pub eq: EqSettings,
+    #[serde(default)]
+    pub replay_gain: ReplayGainMode,
+    #[serde(default = "default_tag_cache")]
+    pub tag_cache: bool,
+}
+
+const fn default_tag_cache() -> bool {
+    true
 }
 
 impl Default for PersistedState {
@@ -85,6 +173,8 @@ impl Default for PersistedState {
             shuffle: false,
             repeat: RepeatMode::Off,
             eq: EqSettings::default(),
+            replay_gain: ReplayGainMode::Off,
+            tag_cache: true,
         }
     }
 }

@@ -192,4 +192,202 @@ fn shuffle_treats_repeated_paths_as_distinct_entries() {
     assert_eq!(queue.next_track(), None);
     assert_eq!(queue.prev_track(), Some(Path::new("a")));
     assert_eq!(queue.current_index(), Some(1));
+    assert_eq!(queue.index_of(Path::new("a")), Some(0));
+}
+
+#[test]
+fn index_of_stays_in_sync_across_replace_range_and_duplicates() {
+    let mut queue = QueueManager::with_current(
+        ["a", "b", "c", "d"].map(PathBuf::from).into(),
+        Some(Path::new("c")),
+    );
+    assert_eq!(queue.current_index(), Some(2));
+    assert_eq!(queue.index_of(Path::new("a")), Some(0));
+    assert_eq!(queue.index_of(Path::new("d")), Some(3));
+    assert_eq!(queue.index_of(Path::new("missing")), None);
+
+    // Same-length reorder updates indices in place.
+    queue.replace_range(1..3, vec!["c".into(), "b".into()], Some(Path::new("c")));
+    assert_eq!(queue.index_of(Path::new("c")), Some(1));
+    assert_eq!(queue.index_of(Path::new("b")), Some(2));
+    assert_eq!(queue.index_of(Path::new("d")), Some(3));
+
+    // Insert shifts trailing indices.
+    queue.replace_range(0..1, vec!["x".into(), "y".into()], Some(Path::new("c")));
+    assert_eq!(queue.index_of(Path::new("a")), None);
+    assert_eq!(queue.index_of(Path::new("x")), Some(0));
+    assert_eq!(queue.index_of(Path::new("y")), Some(1));
+    assert_eq!(queue.index_of(Path::new("c")), Some(2));
+    assert_eq!(queue.index_of(Path::new("d")), Some(4));
+
+    // Delete removes entries and shifts trailing indices back.
+    queue.replace_range(2..4, vec![], Some(Path::new("x")));
+    assert_eq!(queue.index_of(Path::new("c")), None);
+    assert_eq!(queue.index_of(Path::new("b")), None);
+    assert_eq!(queue.index_of(Path::new("d")), Some(2));
+
+    // Duplicate path inserted via replace_range maps to first occurrence.
+    queue.replace_range(2..3, vec!["x".into()], None);
+    assert_eq!(queue.index_of(Path::new("x")), Some(0));
+}
+
+#[test]
+fn bench_queue_index_of() {
+    use std::time::Instant;
+
+    #[cfg(debug_assertions)]
+    const LOOKUPS: usize = 512;
+    #[cfg(not(debug_assertions))]
+    const LOOKUPS: usize = 100_000;
+
+    let tracks: Vec<PathBuf> = (0..5_000)
+        .map(|i| PathBuf::from(format!("lib/Album {:02}/Track {:03}.mp3", i / 100, i % 100)))
+        .collect();
+    let queue = QueueManager::new(tracks.clone());
+
+    let mut targets = Vec::with_capacity(64);
+    for track in tracks.iter().take(16) {
+        targets.push(track.clone());
+    }
+    for i in 0..16 {
+        targets.push(tracks[2_500 + i].clone());
+    }
+    for i in 0..16 {
+        targets.push(tracks[4_984 + i].clone());
+    }
+    for i in 0..16 {
+        targets.push(PathBuf::from(format!("lib/Missing/Track {i:03}.mp3")));
+    }
+
+    let start = Instant::now();
+    let mut found = 0_usize;
+    for i in 0..LOOKUPS {
+        let target = &targets[i & 63];
+        if std::hint::black_box(queue.index_of(std::hint::black_box(target.as_path()))).is_some() {
+            found += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    let expected = (LOOKUPS / 64) * 48 + (LOOKUPS % 64);
+    assert_eq!(found, expected);
+    #[allow(clippy::cast_precision_loss)]
+    {
+        eprintln!(
+            "QueueManager::index_of bench ({LOOKUPS} lookups in 5000 tracks): {:.3} ms ({:.1} ns/lookup)",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1e9 / LOOKUPS as f64
+        );
+    }
+}
+
+#[test]
+fn enqueue_next_plays_before_regular_order_and_resumes_cleanly() {
+    let mut queue = queue();
+    assert_eq!(queue.current(), Some(Path::new("a")));
+    queue.enqueue_next("x".into());
+    queue.enqueue_next("y".into());
+    assert_eq!(queue.peek_next(), Some(Path::new("y")));
+    assert_eq!(queue.next_track(), Some(Path::new("y")));
+    assert_eq!(queue.current(), Some(Path::new("y")));
+    assert_eq!(queue.peek_next(), Some(Path::new("x")));
+    assert_eq!(queue.next_track(), Some(Path::new("x")));
+    assert_eq!(queue.peek_next(), Some(Path::new("b")));
+    assert_eq!(queue.next_track(), Some(Path::new("b")));
+    assert_eq!(queue.current_index(), Some(1));
+
+    // Works with repeat-one and shuffle enabled.
+    queue.set_repeat(RepeatMode::One);
+    queue.set_shuffle(true);
+    queue.enqueue_next("z".into());
+    assert_eq!(queue.peek_next(), Some(Path::new("z")));
+    assert_eq!(queue.next_track(), Some(Path::new("z")));
+    assert_eq!(queue.current(), Some(Path::new("z")));
+    assert_eq!(queue.prev_track(), Some(Path::new("b")));
+    assert_eq!(queue.current(), Some(Path::new("b")));
+}
+
+#[test]
+fn upcoming_lists_up_next_then_regular_order_and_supports_jump() {
+    let mut queue = QueueManager::new(["a", "b", "c", "d"].map(PathBuf::from).into());
+    queue.enqueue_next("x".into());
+    queue.enqueue_next("y".into());
+    assert_eq!(queue.up_next_len(), 2);
+    assert_eq!(queue.upcoming_len(), 5);
+    assert_eq!(
+        queue.upcoming_take(4),
+        vec![
+            UpcomingTrack {
+                path: "y".into(),
+                kind: QueueEntryKind::UpNext
+            },
+            UpcomingTrack {
+                path: "x".into(),
+                kind: QueueEntryKind::UpNext
+            },
+            UpcomingTrack {
+                path: "b".into(),
+                kind: QueueEntryKind::Queued
+            },
+            UpcomingTrack {
+                path: "c".into(),
+                kind: QueueEntryKind::Queued
+            },
+        ]
+    );
+    assert_eq!(queue.peek_upcoming(1), Some(Path::new("x")));
+    assert_eq!(queue.peek_upcoming(3), Some(Path::new("c")));
+    assert_eq!(queue.jump_to_upcoming(1), Some(Path::new("x")));
+    assert_eq!(queue.up_next_len(), 0);
+    assert_eq!(queue.peek_next(), Some(Path::new("b")));
+    assert_eq!(queue.jump_to_upcoming(1), Some(Path::new("c")));
+    assert_eq!(queue.current(), Some(Path::new("c")));
+    assert_eq!(queue.peek_next(), Some(Path::new("d")));
+}
+
+#[test]
+fn remove_reorder_and_clear_upcoming_keep_queue_and_replace_range_safe() {
+    let mut queue = QueueManager::new(["a", "b", "c", "d"].map(PathBuf::from).into());
+    queue.enqueue_next("x".into());
+    // Remove Play Next entry.
+    assert_eq!(queue.remove_upcoming(0), Some("x".into()));
+    assert_eq!(queue.peek_next(), Some(Path::new("b")));
+    // Remove queued entry `c` (upcoming index 1).
+    assert_eq!(queue.remove_upcoming(1), Some("c".into()));
+    assert_eq!(queue.upcoming_take(10).len(), 2);
+    // Pure reorder via replace_range still preserves custom order.
+    queue.replace_range(
+        0..4,
+        vec!["d".into(), "c".into(), "b".into(), "a".into()],
+        Some(Path::new("a")),
+    );
+    assert_eq!(queue.current(), Some(Path::new("a")));
+    assert_eq!(queue.peek_next(), Some(Path::new("b")));
+
+    // Reorder within queued, and across UpNext/Queued boundary in both directions.
+    assert!(queue.move_upcoming(1, 0));
+    assert_eq!(queue.peek_next(), Some(Path::new("d")));
+    queue.enqueue_next("n".into());
+    assert!(queue.move_upcoming(2, 0));
+    assert_eq!(queue.peek_next(), Some(Path::new("b")));
+    assert!(queue.move_upcoming(0, 2));
+    assert_eq!(queue.peek_next(), Some(Path::new("n")));
+    assert_eq!(
+        queue
+            .upcoming_take(10)
+            .into_iter()
+            .map(|e| e.path)
+            .collect::<Vec<_>>(),
+        vec![PathBuf::from("n"), PathBuf::from("d"), PathBuf::from("b")]
+    );
+
+    // Clear leaves current intact and empties upcoming.
+    assert!(queue.clear_upcoming());
+    assert!(!queue.clear_upcoming());
+    assert_eq!(queue.current(), Some(Path::new("a")));
+    assert_eq!(queue.upcoming_len(), 0);
+    assert_eq!(queue.peek_next(), None);
+
+    // Selecting restores the full underlying list.
+    assert_eq!(queue.select(0), Some(Path::new("d")));
+    assert_eq!(queue.upcoming_len(), 3);
 }

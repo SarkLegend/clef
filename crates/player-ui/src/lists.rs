@@ -1,16 +1,18 @@
-use std::{cell::RefCell, num::NonZeroUsize, path::Path};
+use std::{borrow::Cow, cell::RefCell, fmt::Write as _, num::NonZeroUsize, path::Path};
 
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     layout::{self, Limits},
     mouse::{self, Click, click::Kind as ClickKind},
-    renderer,
+    overlay, renderer,
     svg::{self, Svg},
     text::{self, Paragraph as _},
     widget::tree::{self, Tree},
 };
 use iced::{
-    Alignment, Element, Length, Point, Rectangle, Shadow, Size, Theme, border, touch,
+    Alignment, Color, Element, Length, Point, Rectangle, Shadow, Size, Theme, Vector, border,
+    keyboard::{self, Key, key::Named},
+    touch,
     widget::text::{Alignment as TextAlignment, LineHeight, Shaping, Wrapping},
 };
 use lru::LruCache;
@@ -18,9 +20,23 @@ use player_core::ListedTrack;
 
 use crate::{
     Message, Player, icons,
-    library::{format, name, playable},
-    view::{DIM, MINT, MUTED, RAISED, STRONG, TEXT, TINT, time},
+    library::{format, name_cow, playable},
+    view::{DIM, MINT, MUTED, RAISED, STRONG, TEXT, TINT, write_time},
 };
+
+const MENU_PANEL: Color = iced::color!(0x1b_1e_24);
+const MENU_LINE: Color = iced::color!(0x30_35_3e);
+const MENU_WIDTH: f32 = 192.0;
+const MENU_ITEM_HEIGHT: f32 = 32.0;
+const MENU_PADDING_Y: f32 = 6.0;
+const MENU_PADDING_X: f32 = 12.0;
+
+#[cfg(windows)]
+const REVEAL_LABEL: &str = "Reveal in Explorer";
+#[cfg(target_os = "macos")]
+const REVEAL_LABEL: &str = "Reveal in Finder";
+#[cfg(all(unix, not(target_os = "macos")))]
+const REVEAL_LABEL: &str = "Show in File Manager";
 
 pub const ROW: f32 = 44.0;
 pub const FOLDER_ROW: f32 = 34.0;
@@ -109,11 +125,18 @@ fn shape_line<P: text::Paragraph>(
     })
 }
 
-pub(crate) fn shape_fitted<P: text::Paragraph>(
+#[derive(Default)]
+struct FitScratch {
+    boundaries: Vec<usize>,
+    buffer: String,
+}
+
+fn shape_fitted_with<P: text::Paragraph>(
     content: &str,
     size: f32,
     font: P::Font,
     max_width: f32,
+    scratch: &mut FitScratch,
 ) -> P {
     let full = shape_line::<P>(content, size, font, TextAlignment::Left);
     if content.is_empty() || full.min_width() <= max_width {
@@ -126,20 +149,22 @@ pub(crate) fn shape_fitted<P: text::Paragraph>(
     if ellipsis.min_width() > max_width {
         return shape_line::<P>("", size, font, TextAlignment::Left);
     }
-    let boundaries: Vec<usize> = content.char_indices().map(|(i, _)| i).collect();
-    if boundaries.len() <= 1 {
+    scratch.boundaries.clear();
+    scratch
+        .boundaries
+        .extend(content.char_indices().map(|(i, _)| i));
+    if scratch.boundaries.len() <= 1 {
         return ellipsis;
     }
     let mut lo = 1_usize;
-    let mut hi = boundaries.len() - 1;
+    let mut hi = scratch.boundaries.len() - 1;
     let mut best = ellipsis;
-    let mut buffer = String::with_capacity(content.len().min(64) + ELLIPSIS.len());
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        buffer.clear();
-        buffer.push_str(&content[..boundaries[mid]]);
-        buffer.push_str(ELLIPSIS);
-        let candidate = shape_line::<P>(&buffer, size, font, TextAlignment::Left);
+        scratch.buffer.clear();
+        scratch.buffer.push_str(&content[..scratch.boundaries[mid]]);
+        scratch.buffer.push_str(ELLIPSIS);
+        let candidate = shape_line::<P>(&scratch.buffer, size, font, TextAlignment::Left);
         if candidate.min_width() <= max_width {
             best = candidate;
             lo = mid + 1;
@@ -148,6 +173,17 @@ pub(crate) fn shape_fitted<P: text::Paragraph>(
         }
     }
     best
+}
+
+#[cfg(test)]
+pub(crate) fn shape_fitted<P: text::Paragraph>(
+    content: &str,
+    size: f32,
+    font: P::Font,
+    max_width: f32,
+) -> P {
+    let mut scratch = FitScratch::default();
+    shape_fitted_with(content, size, font, max_width, &mut scratch)
 }
 
 struct TrackColumns {
@@ -200,6 +236,8 @@ struct TrackRowCache<P> {
     title_w_bits: u32,
     artist_w_bits: u32,
     rows: LruCache<usize, CachedTrackRow<P>>,
+    scratch: FitScratch,
+    label: String,
 }
 
 impl<P> TrackRowCache<P> {
@@ -209,6 +247,8 @@ impl<P> TrackRowCache<P> {
             title_w_bits: 0,
             artist_w_bits: 0,
             rows: LruCache::new(cache_cap(TRACK_CACHE_CAP)),
+            scratch: FitScratch::default(),
+            label: String::with_capacity(16),
         }
     }
 
@@ -230,6 +270,7 @@ impl<P> TrackRowCache<P> {
 struct TrackListState<P> {
     previous_click: Option<Click>,
     last_row: Option<usize>,
+    menu_hover: Option<usize>,
     cache: RefCell<TrackRowCache<P>>,
 }
 
@@ -238,6 +279,7 @@ impl<P> Default for TrackListState<P> {
         Self {
             previous_click: None,
             last_row: None,
+            menu_hover: None,
             cache: RefCell::new(TrackRowCache::new()),
         }
     }
@@ -298,11 +340,16 @@ where
         if shell.is_event_captured() {
             return;
         }
-        if !matches!(
+        let is_right = matches!(
+            event,
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+        );
+        let is_left = matches!(
             event,
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 | iced::Event::Touch(touch::Event::FingerPressed { .. })
-        ) {
+        );
+        if !is_left && !is_right {
             return;
         }
         let Some(pos) = cursor.position_over(*viewport) else {
@@ -320,6 +367,12 @@ where
             .state
             .downcast_mut::<TrackListState<Renderer::Paragraph>>();
         let path = entry.path.clone();
+        if is_right {
+            state.menu_hover = None;
+            shell.publish(Message::OpenTrackMenu(path, pos));
+            shell.capture_event();
+            return;
+        }
         shell.publish(Message::Select(path.clone()));
         let new_click = Click::new(pos, mouse::Button::Left, state.previous_click);
         if new_click.kind() == ClickKind::Double && state.last_row == Some(row) {
@@ -328,6 +381,32 @@ where
         state.previous_click = Some(new_click);
         state.last_row = Some(row);
         shell.capture_event();
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        _layout: Layout<'b>,
+        _renderer: &Renderer,
+        _viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let menu = self.player.context_menu.as_ref()?;
+        let state = tree
+            .state
+            .downcast_mut::<TrackListState<Renderer::Paragraph>>();
+        let mut items = Vec::with_capacity(4);
+        items.push(("Play", Message::PlayFrom(menu.path.clone())));
+        if playable(&menu.path) {
+            items.push(("Play Next", Message::PlayNext(menu.path.clone())));
+        }
+        items.push((REVEAL_LABEL, Message::RevealTrack(menu.path.clone())));
+        items.push(("Copy path", Message::CopyPath(menu.path.clone())));
+        Some(overlay::Element::new(Box::new(TrackMenuOverlay {
+            origin: menu.position + translation,
+            items,
+            hovered: &mut state.menu_hover,
+        })))
     }
 
     fn mouse_interaction(
@@ -391,7 +470,8 @@ where
             let path = entry.path.as_path();
             let current = current_path == Some(path);
             let selected = selected_path == Some(path);
-            let has_tags = library.tags.contains_key(path);
+            let tag = library.tags.get(path);
+            let has_tags = tag.is_some();
             let row_y = bounds.y + display_index as f32 * ROW;
 
             if current || selected {
@@ -414,14 +494,17 @@ where
                 .peek(&source_index)
                 .is_none_or(|row| row.display_index != display_index || row.had_tags != has_tags);
             if needs_build {
+                let cache_ref = &mut *cache;
                 let row = build_track_row::<Renderer::Paragraph>(
                     entry,
-                    library.tags.get(path),
+                    tag,
                     display_index,
                     title_fit,
                     artist_fit,
+                    &mut cache_ref.scratch,
+                    &mut cache_ref.label,
                 );
-                cache.rows.put(source_index, row);
+                cache_ref.rows.put(source_index, row);
             }
             let Some(cached) = cache.rows.get(&source_index) else {
                 continue;
@@ -534,40 +617,218 @@ where
     }
 }
 
+struct TrackMenuOverlay<'a> {
+    origin: Point,
+    items: Vec<(&'static str, Message)>,
+    hovered: &'a mut Option<usize>,
+}
+
+impl<Renderer> iced::advanced::Overlay<Message, Theme, Renderer> for TrackMenuOverlay<'_>
+where
+    Renderer: renderer::Renderer + text::Renderer<Font = iced::Font>,
+{
+    #[allow(clippy::cast_precision_loss, reason = "Menu has at most 4 items")]
+    fn layout(&mut self, _renderer: &Renderer, bounds: Size) -> layout::Node {
+        let height = self.items.len() as f32 * MENU_ITEM_HEIGHT + MENU_PADDING_Y * 2.0;
+        let max_x = (bounds.width - MENU_WIDTH - 8.0).max(8.0);
+        let max_y = (bounds.height - height - 8.0).max(8.0);
+        let pos = Point::new(
+            self.origin.x.clamp(8.0, max_x),
+            self.origin.y.clamp(8.0, max_y),
+        );
+        layout::Node::new(Size::new(MENU_WIDTH, height)).move_to(pos)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Cursor offset is inside menu bounds and bounded by item count"
+    )]
+    fn update(
+        &mut self,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let bounds = layout.bounds();
+        let inner_y = bounds.y + MENU_PADDING_Y;
+        let item_at = |pos: Point| -> Option<usize> {
+            if !bounds.contains(pos) || pos.y < inner_y {
+                return None;
+            }
+            let idx = ((pos.y - inner_y) / MENU_ITEM_HEIGHT).floor() as usize;
+            (idx < self.items.len()).then_some(idx)
+        };
+        match event {
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let next = cursor.position().and_then(item_at);
+                if *self.hovered != next {
+                    *self.hovered = next;
+                    shell.request_redraw();
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position()
+                    && let Some(idx) = item_at(pos)
+                {
+                    let (_, msg) = &self.items[idx];
+                    shell.publish(msg.clone());
+                    shell.capture_event();
+                } else {
+                    shell.publish(Message::CloseTrackMenu);
+                    shell.capture_event();
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if !cursor.position().is_some_and(|pos| bounds.contains(pos)) {
+                    shell.publish(Message::CloseTrackMenu);
+                }
+            }
+            iced::Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                shell.publish(Message::CloseTrackMenu);
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                ..
+            }) => {
+                shell.publish(Message::CloseTrackMenu);
+                shell.capture_event();
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if cursor
+            .position()
+            .is_some_and(|pos| layout.bounds().contains(pos))
+        {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "Menu has at most 4 items")]
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+    ) {
+        let bounds = layout.bounds();
+        renderer.with_layer(bounds, |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: border::rounded(8).width(1).color(MENU_LINE),
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                        offset: Vector::new(0.0, 6.0),
+                        blur_radius: 16.0,
+                    },
+                    snap: true,
+                },
+                MENU_PANEL,
+            );
+            for (idx, (label, _)) in self.items.iter().enumerate() {
+                let item_y = bounds.y + MENU_PADDING_Y + idx as f32 * MENU_ITEM_HEIGHT;
+                if *self.hovered == Some(idx) {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                Point::new(bounds.x + 5.0, item_y + 2.0),
+                                Size::new(bounds.width - 10.0, MENU_ITEM_HEIGHT - 4.0),
+                            ),
+                            border: border::rounded(5),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        RAISED,
+                    );
+                }
+                let para = shape_line::<Renderer::Paragraph>(
+                    label,
+                    13.0,
+                    iced::Font::DEFAULT,
+                    TextAlignment::Left,
+                );
+                renderer.fill_paragraph(
+                    &para,
+                    Point::new(
+                        bounds.x + MENU_PADDING_X,
+                        item_y + (MENU_ITEM_HEIGHT - para.min_height()) * 0.5,
+                    ),
+                    TEXT,
+                    bounds,
+                );
+            }
+        });
+    }
+}
+
 fn build_track_row<P: text::Paragraph<Font = iced::Font>>(
     entry: &ListedTrack,
     info: Option<&player_core::TrackMetadata>,
     display_index: usize,
     title_fit: f32,
     artist_fit: f32,
+    scratch: &mut FitScratch,
+    label: &mut String,
 ) -> CachedTrackRow<P> {
     let path = entry.path.as_path();
-    let title = info
+    let title: Cow<'_, str> = info
         .and_then(|tag| tag.title.as_deref())
-        .map_or_else(|| name(path), str::to_owned);
+        .map_or_else(|| name_cow(path), Cow::Borrowed);
     let artist = info.and_then(|tag| tag.artist.as_deref()).unwrap_or("—");
-    let duration = info
-        .and_then(|tag| tag.duration)
-        .map_or_else(|| "—".to_owned(), time);
-    let index_label = (display_index + 1).to_string();
     let fmt_label = format(path);
 
-    let index_para = shape_fitted::<P>(
-        &index_label,
+    label.clear();
+    let _ = write!(label, "{}", display_index + 1);
+    let index_para = shape_fitted_with::<P>(
+        label,
         12.0,
         iced::Font::DEFAULT,
         (COL_NUM - 1.0).max(0.0),
+        scratch,
     );
-    let title_para = shape_fitted::<P>(&title, 14.0, STRONG, title_fit);
-    let folder_para = (!entry.relative_folder.is_empty())
-        .then(|| shape_fitted::<P>(&entry.relative_folder, 11.0, iced::Font::DEFAULT, title_fit));
-    let artist_para = shape_fitted::<P>(artist, 13.0, iced::Font::DEFAULT, artist_fit);
-    let format_para = shape_fitted::<P>(&fmt_label, 11.0, STRONG, (COL_FMT - 14.0).max(0.0));
-    let duration_para = shape_fitted::<P>(
-        &duration,
+    let title_para = shape_fitted_with::<P>(&title, 14.0, STRONG, title_fit, scratch);
+    let folder_para = (!entry.relative_folder.is_empty()).then(|| {
+        shape_fitted_with::<P>(
+            &entry.relative_folder,
+            11.0,
+            iced::Font::DEFAULT,
+            title_fit,
+            scratch,
+        )
+    });
+    let artist_para =
+        shape_fitted_with::<P>(artist, 13.0, iced::Font::DEFAULT, artist_fit, scratch);
+    let format_para =
+        shape_fitted_with::<P>(&fmt_label, 11.0, STRONG, (COL_FMT - 14.0).max(0.0), scratch);
+    let duration_text: &str = if let Some(dur) = info.and_then(|tag| tag.duration) {
+        label.clear();
+        write_time(label, dur);
+        label.as_str()
+    } else {
+        "—"
+    };
+    let duration_para = shape_fitted_with::<P>(
+        duration_text,
         13.0,
         iced::Font::DEFAULT,
         (COL_TIME - 1.0).max(0.0),
+        scratch,
     );
 
     CachedTrackRow {
@@ -591,6 +852,8 @@ struct FolderRowCache<P> {
     folders_revision: u64,
     width_bits: u32,
     rows: LruCache<usize, CachedFolderRow<P>>,
+    scratch: FitScratch,
+    label: String,
 }
 
 impl<P> FolderRowCache<P> {
@@ -599,6 +862,8 @@ impl<P> FolderRowCache<P> {
             folders_revision: u64::MAX,
             width_bits: 0,
             rows: LruCache::new(cache_cap(FOLDER_CACHE_CAP)),
+            scratch: FitScratch::default(),
+            label: String::with_capacity(16),
         }
     }
 
@@ -725,10 +990,10 @@ where
                 let arrow_x = bounds.x + indent;
                 let button_x = arrow_x + FOLDER_ARROW_WIDTH;
                 if folder.has_children && pos.x >= arrow_x && pos.x < button_x {
-                    shell.publish(Message::Collapse(folder.path.clone()));
+                    shell.publish(Message::Collapse(folder.path.to_path_buf()));
                     shell.capture_event();
                 } else if pos.x >= button_x {
-                    shell.publish(Message::Folder(folder.path.clone()));
+                    shell.publish(Message::Folder(folder.path.to_path_buf()));
                     shell.capture_event();
                 }
             }
@@ -794,7 +1059,7 @@ where
         let selected: Option<&Path> = self.player.state.selected_folder.as_deref();
         for (offset, folder) in folders[first..end].iter().enumerate() {
             let index = first + offset;
-            let active = selected == Some(folder.path.as_path());
+            let active = selected == Some(folder.path.as_ref());
             let hovered = state.hovered == Some(index);
             let icon_color = if active { MINT } else { MUTED };
             let text_color = if active { MINT } else { TEXT };
@@ -839,9 +1104,11 @@ where
             }
 
             if cache.rows.peek(&index).is_none() {
-                let count_label = folder.track_count.to_string();
+                let cache_ref = &mut *cache;
+                cache_ref.label.clear();
+                let _ = write!(cache_ref.label, "{}", folder.track_count);
                 let count_para = shape_line::<Renderer::Paragraph>(
-                    &count_label,
+                    &cache_ref.label,
                     12.0,
                     iced::Font::DEFAULT,
                     TextAlignment::Left,
@@ -852,13 +1119,14 @@ where
                     + count_para.min_width()
                     + 1.0;
                 let name_fit = (btn_w - reserved).max(0.0);
-                let name_para = shape_fitted::<Renderer::Paragraph>(
+                let name_para = shape_fitted_with::<Renderer::Paragraph>(
                     &folder.name,
                     13.0,
                     iced::Font::DEFAULT,
                     name_fit,
+                    &mut cache_ref.scratch,
                 );
-                cache.rows.put(
+                cache_ref.rows.put(
                     index,
                     CachedFolderRow {
                         name_para,

@@ -81,6 +81,7 @@ impl Player {
             }
             return Task::none();
         };
+        self.sync_replay_gain_for(&path);
         if !self.send(AudioCommand::Play(path.clone())) {
             return Task::none();
         }
@@ -89,8 +90,39 @@ impl Player {
         self.started(path, Duration::ZERO)
     }
 
+    pub fn replay_gain_for(&self, path: &Path) -> f32 {
+        self.library
+            .tags
+            .get(path)
+            .map_or(1.0, |m| m.replay_gain.linear_gain(self.state.replay_gain))
+    }
+
+    pub fn sync_replay_gain_for(&mut self, path: &Path) {
+        let target = self.replay_gain_for(path);
+        if self.engine.is_some()
+            && target.to_bits() != self.applied_replay_gain.to_bits()
+            && self.send(AudioCommand::SetReplayGain(target))
+        {
+            self.applied_replay_gain = target;
+        }
+    }
+
+    pub fn sync_replay_gain(&mut self) {
+        let target = self
+            .state
+            .track
+            .as_deref()
+            .map_or(1.0, |path| self.replay_gain_for(path));
+        if self.engine.is_some()
+            && target.to_bits() != self.applied_replay_gain.to_bits()
+            && self.send(AudioCommand::SetReplayGain(target))
+        {
+            self.applied_replay_gain = target;
+        }
+    }
+
     // Commit the selection only after the bounded command queue accepts Play.
-    fn started(&mut self, path: PathBuf, position: Duration) -> Task<Message> {
+    pub(crate) fn started(&mut self, path: PathBuf, position: Duration) -> Task<Message> {
         self.error = None;
         self.output_failed = false;
         self.playback = PlaybackState::Playing;
@@ -115,6 +147,7 @@ impl Player {
             PlaybackState::Stopped => {
                 if let Some(path) = self.queue.current().map(Path::to_owned) {
                     let position = self.state.position;
+                    self.sync_replay_gain_for(&path);
                     if self.enqueue(|engine| engine.play_at(path.clone(), position, false)) {
                         return self.started(path, position);
                     }
@@ -195,6 +228,7 @@ impl Player {
             self.queue.peek_previous()
         };
         if let Some(path) = target.map(Path::to_owned) {
+            self.sync_replay_gain_for(&path);
             if !self.send(AudioCommand::Play(path.clone())) {
                 return Task::none();
             }
@@ -314,6 +348,7 @@ impl Player {
             }
         }
         let task = if cover_changed {
+            self.sync_replay_gain();
             self.load_cover()
         } else {
             Task::none()

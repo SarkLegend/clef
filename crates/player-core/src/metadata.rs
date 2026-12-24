@@ -15,11 +15,11 @@ use lofty::{
     mpeg::{Layer, MpegFile},
     picture::PictureType,
     probe::Probe,
-    tag::{Accessor, Tag},
+    tag::{Accessor, ItemKey, Tag},
 };
 use lru::LruCache;
 
-use crate::{CoreError, TrackMetadata};
+use crate::{CoreError, ReplayGain, TrackMetadata};
 
 // Limit retained encoded bytes independently of thumbnail dimensions and
 // Lofty's own per-item parsing limit.
@@ -123,6 +123,7 @@ fn parse_track(path: &Path, options: ParseOptions) -> Result<CachedTrack, CoreEr
     };
 
     let mut tags = file.primary_tag().into_iter().chain(file.tags());
+    let replay_gain = parse_replay_gain(tags.clone());
     let metadata = TrackMetadata {
         path: path.to_owned(),
         title: tags.clone().find_map(Accessor::title).map(Cow::into_owned),
@@ -132,6 +133,7 @@ fn parse_track(path: &Path, options: ParseOptions) -> Result<CachedTrack, CoreEr
         duration: Some(file.properties().duration()),
         codec,
         sample_rate_hz: file.properties().sample_rate(),
+        replay_gain,
     };
     let cover_art = file
         .tags()
@@ -144,6 +146,56 @@ fn parse_track(path: &Path, options: ParseOptions) -> Result<CachedTrack, CoreEr
         metadata,
         cover_art,
     })
+}
+
+fn parse_gain_db(text: &str) -> Option<f32> {
+    let trimmed = text.trim();
+    let numeric = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("db") {
+        trimmed[..trimmed.len() - 2].trim()
+    } else {
+        trimmed
+    };
+    let value = numeric.parse::<f32>().ok()?;
+    (value.is_finite() && (-60.0..=60.0).contains(&value)).then_some(value)
+}
+
+fn parse_peak(text: &str) -> Option<f32> {
+    let value = text.trim().parse::<f32>().ok()?;
+    (value.is_finite() && value > 0.0 && value <= 10.0).then_some(value)
+}
+
+fn parse_replay_gain<'a>(tags: impl Iterator<Item = &'a Tag> + Clone) -> ReplayGain {
+    let mut rg = ReplayGain::default();
+    for tag in tags {
+        if rg.track_gain_db.is_none() {
+            rg.track_gain_db = tag
+                .get_string(ItemKey::ReplayGainTrackGain)
+                .and_then(parse_gain_db);
+        }
+        if rg.track_peak.is_none() {
+            rg.track_peak = tag
+                .get_string(ItemKey::ReplayGainTrackPeak)
+                .and_then(parse_peak);
+        }
+        if rg.album_gain_db.is_none() {
+            rg.album_gain_db = tag
+                .get_string(ItemKey::ReplayGainAlbumGain)
+                .and_then(parse_gain_db);
+        }
+        if rg.album_peak.is_none() {
+            rg.album_peak = tag
+                .get_string(ItemKey::ReplayGainAlbumPeak)
+                .and_then(parse_peak);
+        }
+        if rg.track_gain_db.is_some()
+            && rg.track_peak.is_some()
+            && rg.album_gain_db.is_some()
+            && rg.album_peak.is_some()
+        {
+            break;
+        }
+    }
+    rg
 }
 
 #[cfg(test)]

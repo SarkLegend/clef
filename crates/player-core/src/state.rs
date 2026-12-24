@@ -18,6 +18,18 @@ fn app_data_directory(name: &str) -> Result<PathBuf, CoreError> {
         .ok_or(CoreError::NoDataDirectory)
 }
 
+pub(crate) fn clef_data_dir() -> Result<PathBuf, CoreError> {
+    app_data_directory(APP_NAME)
+}
+
+/// Returns the Clef application data directory.
+///
+/// # Errors
+/// Returns [`CoreError::NoDataDirectory`] if the platform data directory cannot be located.
+pub fn app_data_dir() -> Result<PathBuf, CoreError> {
+    clef_data_dir()
+}
+
 impl PersistedState {
     /// Loads the last selection and settings, falling back to the legacy app
     /// directory if the new state file does not exist yet.

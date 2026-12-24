@@ -42,7 +42,7 @@ impl Clock {
         self.read.load(Ordering::Acquire)
     }
 
-    pub fn volume(&self) -> f32 {
+    pub fn gain(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
     }
 }
@@ -114,10 +114,17 @@ impl Writer {
         )
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, frame: [f32; 2]) {
         if self.producer.try_push(frame).is_ok() {
             self.written += 1;
         }
+    }
+
+    pub fn push_slice(&mut self, frames: &[[f32; 2]]) -> usize {
+        let pushed = self.producer.push_slice(frames);
+        self.written = self.written.saturating_add(pushed as u64);
+        pushed
     }
 
     pub fn discard(&self) {
@@ -130,8 +137,13 @@ impl Writer {
         self.clock.playing.store(playing, Ordering::Release);
     }
 
+    pub fn set_gain(&self, gain: f32) {
+        self.clock.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
     pub fn set_volume(&self, volume: f32) {
-        self.clock.gain.store(volume.to_bits(), Ordering::Relaxed);
+        self.set_gain(volume);
     }
 
     pub fn vacant(&self) -> usize {
@@ -192,7 +204,11 @@ impl Output {
     }
 
     pub fn render<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T], channels: usize) {
-        data.fill(T::EQUILIBRIUM);
+        let Some(slots) = data.len().checked_div(channels) else {
+            data.fill(T::EQUILIBRIUM);
+            self.clock.read.store(self.read, Ordering::Release);
+            return;
+        };
         // Take a bounded view before reading the discard marker. A concurrent seek
         // cannot mix frames from its new timeline into this callback.
         let available = self.consumer.occupied_len();
@@ -207,99 +223,184 @@ impl Output {
 
         self.equalizer.sync(&self.eq);
         let playing = self.clock.playing.load(Ordering::Acquire);
-        let convert = |sample: f32| {
+        let convert = |sample: f32| match T::FORMAT {
+            SampleFormat::F32 | SampleFormat::F64 => T::from_sample(sample),
             // dasp's packed 24-bit conversions require values strictly below +1.
-            if matches!(T::FORMAT, SampleFormat::I24 | SampleFormat::U24) {
+            SampleFormat::I24 | SampleFormat::U24 => {
                 T::from_sample(sample.clamp(-1.0, 1.0f32.next_down()))
-            } else {
-                T::from_sample(sample)
             }
+            _ => T::from_sample(sample.clamp(-1.0, 1.0)),
         };
         let write_frame = |dest: &mut [T], out: [f32; 2]| match dest {
             [mono] => *mono = convert(out[0].midpoint(out[1])),
-            [left, right, ..] => {
+            [left, right] => {
                 *left = convert(out[0]);
                 *right = convert(out[1]);
             }
+            [left, right, extra @ ..] => {
+                *left = convert(out[0]);
+                *right = convert(out[1]);
+                extra.fill(T::EQUILIBRIUM);
+            }
             [] => {}
         };
-        if let Some(slots) = data.len().checked_div(channels) {
-            if playing {
-                if !self.was_playing || skipped > 0 {
-                    self.fade_out_len = 0;
-                    self.fade_out_pos = 0;
-                    self.fade_in_from = self.last_frame;
-                    self.fade_in_pos = 0;
-                    self.fade_in_len = self.fade_frames;
-                }
-                self.was_playing = true;
-                let gain = self.clock.volume();
-                let mut rendered = 0usize;
-                for dest in data
-                    .chunks_exact_mut(channels)
-                    .take(available.saturating_sub(skipped))
-                {
-                    let Some(frame) = self.consumer.try_pop() else {
+
+        if playing {
+            if !self.was_playing || skipped > 0 {
+                self.fade_out_len = 0;
+                self.fade_out_pos = 0;
+                self.fade_in_from = self.last_frame;
+                self.fade_in_pos = 0;
+                self.fade_in_len = self.fade_frames;
+            }
+            self.was_playing = true;
+            let gain = self.clock.gain();
+            let to_render = slots.min(available.saturating_sub(skipped));
+            let (slice_a, slice_b) = self.consumer.as_slices();
+            let mut src_iter = slice_a.iter().chain(slice_b.iter()).take(to_render);
+            let mut rendered = 0_usize;
+            let mut last_out = self.last_frame;
+
+            // Phase 1: micro fade-in after start, resume, or seek.
+            if self.fade_in_pos < self.fade_in_len && to_render > 0 {
+                let fade_budget = (self.fade_in_len - self.fade_in_pos) as usize;
+                let fade_end = to_render.min(fade_budget);
+                let fade_len = self.fade_in_len;
+                let fade_from = self.fade_in_from;
+                for dest in data.chunks_exact_mut(channels).take(fade_end) {
+                    let Some(&frame) = src_iter.next() else {
                         break;
                     };
                     let [el, er] = self.equalizer.process_frame(frame);
                     let target = [el * gain, er * gain];
-                    let out = if self.fade_in_pos < self.fade_in_len {
-                        #[allow(
-                            clippy::cast_precision_loss,
-                            reason = "fade_frames is bounded to ~5 ms of audio samples"
-                        )]
-                        let alpha = (self.fade_in_pos + 1) as f32 / self.fade_in_len as f32;
-                        self.fade_in_pos += 1;
-                        [
-                            self.fade_in_from[0] + (target[0] - self.fade_in_from[0]) * alpha,
-                            self.fade_in_from[1] + (target[1] - self.fade_in_from[1]) * alpha,
-                        ]
-                    } else {
-                        target
-                    };
-                    self.last_frame = [sanitize(out[0]), sanitize(out[1])];
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "fade_frames is bounded to ~5 ms of audio samples"
+                    )]
+                    let alpha = (self.fade_in_pos + 1) as f32 / fade_len as f32;
+                    self.fade_in_pos += 1;
+                    let out = [
+                        fade_from[0] + (target[0] - fade_from[0]) * alpha,
+                        fade_from[1] + (target[1] - fade_from[1]) * alpha,
+                    ];
+                    last_out = out;
                     write_frame(dest, out);
-                    self.read = self.read.saturating_add(1);
                     rendered += 1;
                 }
-                if rendered < slots {
+            }
+
+            // Phase 2: steady-state playing loop with no fade or pause branches.
+            let steady_count = to_render.saturating_sub(rendered);
+            if steady_count > 0 {
+                let bypass_eq = self.equalizer.is_settled_bypass();
+                if bypass_eq {
+                    self.equalizer.mark_processed();
+                }
+                let start = rendered * channels;
+                let end = (rendered + steady_count) * channels;
+                let steady_data = &mut data[start..end];
+                if channels == 2 {
+                    if bypass_eq {
+                        for pair in steady_data.as_chunks_mut::<2>().0 {
+                            let Some(&frame) = src_iter.next() else {
+                                break;
+                            };
+                            let out = [frame[0] * gain, frame[1] * gain];
+                            last_out = out;
+                            pair[0] = convert(out[0]);
+                            pair[1] = convert(out[1]);
+                            rendered += 1;
+                        }
+                    } else {
+                        for pair in steady_data.as_chunks_mut::<2>().0 {
+                            let Some(&frame) = src_iter.next() else {
+                                break;
+                            };
+                            let [el, er] = self.equalizer.process_frame(frame);
+                            let out = [el * gain, er * gain];
+                            last_out = out;
+                            pair[0] = convert(out[0]);
+                            pair[1] = convert(out[1]);
+                            rendered += 1;
+                        }
+                    }
+                } else if bypass_eq {
+                    for dest in steady_data.chunks_exact_mut(channels) {
+                        let Some(&frame) = src_iter.next() else {
+                            break;
+                        };
+                        let out = [frame[0] * gain, frame[1] * gain];
+                        last_out = out;
+                        write_frame(dest, out);
+                        rendered += 1;
+                    }
+                } else {
+                    for dest in steady_data.chunks_exact_mut(channels) {
+                        let Some(&frame) = src_iter.next() else {
+                            break;
+                        };
+                        let [el, er] = self.equalizer.process_frame(frame);
+                        let out = [el * gain, er * gain];
+                        last_out = out;
+                        write_frame(dest, out);
+                        rendered += 1;
+                    }
+                }
+            }
+
+            if rendered > 0 {
+                let _ = self.consumer.skip(rendered);
+                self.read = self.read.saturating_add(rendered as u64);
+                self.last_frame = [sanitize(last_out[0]), sanitize(last_out[1])];
+            }
+            if rendered < slots {
+                self.last_frame = [0.0, 0.0];
+            }
+            let filled = rendered * channels;
+            if filled < data.len() {
+                data[filled..].fill(T::EQUILIBRIUM);
+            }
+        } else {
+            if self.was_playing {
+                self.was_playing = false;
+                self.fade_in_len = 0;
+                self.fade_in_pos = 0;
+                if self.last_frame != [0.0, 0.0] {
+                    self.fade_out_from = self.last_frame;
+                    self.fade_out_pos = 0;
+                    self.fade_out_len = self.fade_frames;
+                }
+            }
+            if self.fade_out_pos < self.fade_out_len {
+                let mut rendered = 0_usize;
+                for dest in data.chunks_exact_mut(channels) {
+                    if self.fade_out_pos >= self.fade_out_len {
+                        break;
+                    }
+                    self.fade_out_pos += 1;
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "fade_frames is bounded to ~5 ms of audio samples"
+                    )]
+                    let remain =
+                        (self.fade_out_len - self.fade_out_pos) as f32 / self.fade_out_len as f32;
+                    let out = [
+                        self.fade_out_from[0] * remain,
+                        self.fade_out_from[1] * remain,
+                    ];
+                    self.last_frame = out;
+                    write_frame(dest, out);
+                    rendered += 1;
+                }
+                if self.fade_out_pos >= self.fade_out_len {
                     self.last_frame = [0.0, 0.0];
                 }
+                let filled = rendered * channels;
+                if filled < data.len() {
+                    data[filled..].fill(T::EQUILIBRIUM);
+                }
             } else {
-                if self.was_playing {
-                    self.was_playing = false;
-                    self.fade_in_len = 0;
-                    self.fade_in_pos = 0;
-                    if self.last_frame != [0.0, 0.0] {
-                        self.fade_out_from = self.last_frame;
-                        self.fade_out_pos = 0;
-                        self.fade_out_len = self.fade_frames;
-                    }
-                }
-                if self.fade_out_pos < self.fade_out_len {
-                    for dest in data.chunks_exact_mut(channels) {
-                        if self.fade_out_pos >= self.fade_out_len {
-                            break;
-                        }
-                        self.fade_out_pos += 1;
-                        #[allow(
-                            clippy::cast_precision_loss,
-                            reason = "fade_frames is bounded to ~5 ms of audio samples"
-                        )]
-                        let remain = (self.fade_out_len - self.fade_out_pos) as f32
-                            / self.fade_out_len as f32;
-                        let out = [
-                            self.fade_out_from[0] * remain,
-                            self.fade_out_from[1] * remain,
-                        ];
-                        self.last_frame = out;
-                        write_frame(dest, out);
-                    }
-                    if self.fade_out_pos >= self.fade_out_len {
-                        self.last_frame = [0.0, 0.0];
-                    }
-                }
+                data.fill(T::EQUILIBRIUM);
             }
         }
         self.clock.read.store(self.read, Ordering::Release);

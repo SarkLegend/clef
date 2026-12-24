@@ -11,21 +11,26 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use audio_engine::{AudioCommand, AudioEngine, AudioError};
 use iced::{
-    Application, Program, Subscription, Task, Theme, event,
+    Application, Point, Program, Subscription, Task, Theme, event,
     keyboard::{self, Key, key::Named},
-    widget::{image::Handle, operation},
+    widget::operation,
     window,
 };
 use player_core::{
-    CoreError, EqPreset, PersistedState, PlaybackState, QueueManager, TrackMetadata,
+    CoreError, EqPreset, PersistedState, PlaybackState, Playlist, PlaylistPathMode, QueueManager,
+    TrackMetadata,
 };
 use thiserror::Error;
 
-use library::{Library, Listing};
+use library::{CachedCover, ExternalOpen, Library, Listing};
 use playback::Audio;
 
 const TITLE: &str = "Clef";
@@ -33,22 +38,34 @@ const FILTER: &str = "filter";
 const TRACKS: &str = "tracks";
 
 fn main() -> iced::Result {
-    application().run()
+    let launch_path = std::env::args_os().nth(1).map(PathBuf::from);
+    application_with(launch_path).run()
 }
 
+#[cfg(test)]
 fn application() -> Application<impl Program<State = Player, Message = Message, Theme = Theme>> {
-    iced::application(Player::boot, Player::update, view::view)
-        .title(TITLE)
-        .theme(Theme::Dark)
-        .subscription(Player::subscription)
-        .window(window::Settings {
-            size: iced::Size::new(1060.0, 680.0),
-            min_size: Some(iced::Size::new(800.0, 490.0)),
-            icon: icons::app_icon(),
-            exit_on_close_request: false,
-            ..Default::default()
-        })
-        .centered()
+    application_with(None)
+}
+
+fn application_with(
+    launch_path: Option<PathBuf>,
+) -> Application<impl Program<State = Player, Message = Message, Theme = Theme>> {
+    iced::application(
+        move || Player::boot_with(launch_path.clone()),
+        Player::update,
+        view::view,
+    )
+    .title(TITLE)
+    .theme(Theme::Dark)
+    .subscription(Player::subscription)
+    .window(window::Settings {
+        size: iced::Size::new(1060.0, 680.0),
+        min_size: Some(iced::Size::new(800.0, 490.0)),
+        icon: icons::app_icon(),
+        exit_on_close_request: false,
+        ..Default::default()
+    })
+    .centered()
 }
 
 #[derive(Debug, Error)]
@@ -84,12 +101,34 @@ fn worker<T: Send + 'static>(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackNav {
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TrackMenu {
+    path: PathBuf,
+    position: Point,
+}
+
 #[derive(Clone)]
 enum Message {
     Restored(Result<PersistedState, String>),
     Output(Result<Arc<dyn Audio>, String>),
     Open,
     Picked(Option<PathBuf>),
+    OpenPlaylist,
+    PickedPlaylist(Option<PathBuf>),
+    SavePlaylist,
+    PickedSavePlaylist(Option<PathBuf>),
+    PlaylistSaved(Result<PathBuf, String>),
+    ExternalDrop(PathBuf),
+    ExternalHover(bool),
+    ExternalOpened(u64, Result<ExternalOpen, String>),
     Listed(u64, Result<Arc<Listing>, String>),
     Folder(PathBuf),
     Collapse(PathBuf),
@@ -98,10 +137,20 @@ enum Message {
         std::ops::Range<usize>,
         Result<Arc<[TrackMetadata]>, String>,
     ),
-    Cover(PathBuf, Result<(TrackMetadata, Option<Handle>), String>),
+    Cover(
+        PathBuf,
+        Result<(TrackMetadata, Option<CachedCover>), String>,
+    ),
     FocusFilter,
     Filter(String),
     Select(PathBuf),
+    NavigateList(TrackNav),
+    OpenTrackMenu(PathBuf, Point),
+    CloseTrackMenu,
+    PlayNext(PathBuf),
+    RevealTrack(PathBuf),
+    RevealDone(Result<(), String>),
+    CopyPath(PathBuf),
     Activate,
     PlayFrom(PathBuf),
     Previous,
@@ -112,6 +161,7 @@ enum Message {
     Next,
     Shuffle(bool),
     Repeat,
+    CycleReplayGain,
     Preview(f32),
     Release,
     Seek(Duration),
@@ -120,6 +170,11 @@ enum Message {
     VolumeStep(f32),
     ToggleMute,
     ToggleEq,
+    ToggleQueue,
+    QueuePlay(usize),
+    QueueRemove(usize),
+    QueueMove(usize, usize),
+    QueueClear,
     EqEnabled(bool),
     EqPreset(EqPreset),
     EqPreamp(f32),
@@ -138,6 +193,7 @@ enum Message {
     Raise,
     Dismiss,
     Saved(Result<(), String>),
+    TagCacheSaved(Result<(), String>),
     Close,
     AudioClosed,
 }
@@ -172,14 +228,24 @@ struct Player {
     error: Option<String>,
     restored: bool,
     saving: SaveState,
+    tag_cache_dirty: bool,
+    tag_cache_saving: SaveState,
     opening_audio: bool,
     closing: Option<Closing>,
     eq_open: bool,
+    queue_open: bool,
     eq_dirty: bool,
     eq_generation: u64,
     eq_seen_generation: u64,
     unmute_volume: f32,
+    applied_replay_gain: f32,
     output_failed: bool,
+    pending_open: Option<PathBuf>,
+    pending_play: Option<PathBuf>,
+    drag_hover: bool,
+    context_menu: Option<TrackMenu>,
+    pos_label: (u64, String),
+    dur_label: (u64, String),
 }
 
 impl Default for Player {
@@ -201,14 +267,24 @@ impl Default for Player {
             error: None,
             restored: false,
             saving: SaveState::Idle,
+            tag_cache_dirty: false,
+            tag_cache_saving: SaveState::Idle,
             opening_audio: false,
             closing: None,
             eq_open: false,
+            queue_open: false,
             eq_dirty: false,
             eq_generation: 0,
             eq_seen_generation: 0,
             unmute_volume: 1.0,
+            applied_replay_gain: 1.0,
             output_failed: false,
+            pending_open: None,
+            pending_play: None,
+            drag_hover: false,
+            context_menu: None,
+            pos_label: (0, "0:00".to_owned()),
+            dur_label: (0, "0:00".to_owned()),
         }
     }
 }
@@ -217,45 +293,121 @@ fn reset_scroll() -> Task<Message> {
     operation::scroll_to(TRACKS, operation::AbsoluteOffset::<f32>::default())
 }
 
+fn reveal_track_in_os(path: &Path) -> Result<(), UiError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let text = path.to_string_lossy();
+        let clean = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        if clean.contains('"') {
+            return Err(UiError::Core(CoreError::Io {
+                path: path.to_owned(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains quotes",
+                ),
+            }));
+        }
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|source| {
+                UiError::Core(CoreError::Io {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|source| {
+                UiError::Core(CoreError::Io {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|source| {
+                UiError::Core(CoreError::Io {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+    }
+}
+
 fn shortcut(event: iced::Event, status: event::Status, _: window::Id) -> Option<Message> {
-    let iced::Event::Keyboard(keyboard::Event::KeyPressed {
-        key,
-        modifiers,
-        repeat,
-        ..
-    }) = event
-    else {
-        return None;
-    };
-    if modifiers.command() && !modifiers.alt() && !modifiers.shift() && !repeat {
-        return match key.as_ref() {
-            Key::Character(c) if c.eq_ignore_ascii_case("o") => Some(Message::Open),
-            Key::Character(c) if c.eq_ignore_ascii_case("f") => Some(Message::FocusFilter),
-            Key::Character(c) if c.eq_ignore_ascii_case("e") => Some(Message::ToggleEq),
-            _ => None,
-        };
-    }
-    // Text input captures spaces and cursor movement while it has focus.
-    if status == event::Status::Captured || !modifiers.is_empty() {
-        return None;
-    }
-    match key.as_ref() {
-        Key::Named(Named::Space) | Key::Character(" ") if !repeat => Some(Message::Toggle),
-        Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
-        Key::Named(Named::ArrowLeft) => Some(Message::Skip(false, Duration::from_secs(5))),
-        Key::Named(Named::ArrowRight) => Some(Message::Skip(true, Duration::from_secs(5))),
-        Key::Named(Named::ArrowUp) => Some(Message::VolumeStep(0.05)),
-        Key::Named(Named::ArrowDown) => Some(Message::VolumeStep(-0.05)),
-        Key::Character(c) if c.eq_ignore_ascii_case("m") && !repeat => Some(Message::ToggleMute),
+    match event {
+        iced::Event::Window(window::Event::FileHovered(_)) => Some(Message::ExternalHover(true)),
+        iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::ExternalHover(false)),
+        iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::ExternalDrop(path)),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) => {
+            if modifiers.command() && !modifiers.alt() && !modifiers.shift() && !repeat {
+                return match key.as_ref() {
+                    Key::Character(c) if c.eq_ignore_ascii_case("o") => Some(Message::Open),
+                    Key::Character(c) if c.eq_ignore_ascii_case("f") => Some(Message::FocusFilter),
+                    Key::Character(c) if c.eq_ignore_ascii_case("e") => Some(Message::ToggleEq),
+                    Key::Character(c) if c.eq_ignore_ascii_case("u") => Some(Message::ToggleQueue),
+                    _ => None,
+                };
+            }
+            // Text input captures spaces, cursor movement, Home, and End while focused.
+            if status == event::Status::Captured || !modifiers.is_empty() {
+                return None;
+            }
+            match key.as_ref() {
+                Key::Named(Named::Space) | Key::Character(" ") if !repeat => Some(Message::Toggle),
+                Key::Named(Named::Enter) if !repeat => Some(Message::Activate),
+                Key::Named(Named::ArrowLeft) => Some(Message::Skip(false, Duration::from_secs(5))),
+                Key::Named(Named::ArrowRight) => Some(Message::Skip(true, Duration::from_secs(5))),
+                Key::Named(Named::ArrowUp) => Some(Message::VolumeStep(0.05)),
+                Key::Named(Named::ArrowDown) => Some(Message::VolumeStep(-0.05)),
+                Key::Named(Named::Home) if !repeat => Some(Message::NavigateList(TrackNav::Home)),
+                Key::Named(Named::End) if !repeat => Some(Message::NavigateList(TrackNav::End)),
+                Key::Named(Named::PageUp) => Some(Message::NavigateList(TrackNav::PageUp)),
+                Key::Named(Named::PageDown) => Some(Message::NavigateList(TrackNav::PageDown)),
+                Key::Character(c) if c.eq_ignore_ascii_case("m") && !repeat => {
+                    Some(Message::ToggleMute)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 impl Player {
+    #[cfg(test)]
     fn boot() -> (Self, Task<Message>) {
+        Self::boot_with(None)
+    }
+
+    fn boot_with(launch_path: Option<PathBuf>) -> (Self, Task<Message>) {
+        let mut library = Library::default();
+        library.tag_cache_dir = player_core::app_data_dir().ok();
         (
             Self {
+                library,
                 opening_audio: true,
+                pending_open: launch_path,
                 ..Self::default()
             },
             Task::batch([
@@ -297,6 +449,7 @@ impl Player {
                     | Message::MediaClosed(_)
                     | Message::TrayClosed
                     | Message::Saved(_)
+                    | Message::TagCacheSaved(_)
             )
         {
             return Task::none();
@@ -307,6 +460,27 @@ impl Player {
                 Message::ToggleEq => {
                     self.eq_open = !self.eq_open;
                     return Task::none();
+                }
+                Message::ToggleQueue => {
+                    self.queue_open = !self.queue_open;
+                    return Task::none();
+                }
+                Message::ExternalHover(hovering) => {
+                    self.drag_hover = hovering;
+                    return Task::none();
+                }
+                Message::OpenTrackMenu(path, position) => {
+                    self.library.selected = Some(path.clone());
+                    self.context_menu = Some(TrackMenu { path, position });
+                    return Task::none();
+                }
+                Message::CloseTrackMenu => {
+                    self.context_menu = None;
+                    return Task::none();
+                }
+                Message::NavigateList(nav) => {
+                    self.context_menu = None;
+                    return self.navigate_list(nav);
                 }
                 Message::Collapse(path) => {
                     if !self.library.expanded.remove(&path) {
@@ -339,11 +513,10 @@ impl Player {
                     let prev_playback = self.playback;
                     let prev_secs = self.state.position.as_secs();
                     let (task, track_changed) = self.poll();
+                    self.sync_time_labels();
                     let transition = prev_playback != self.playback || track_changed;
-                    if let Some(media) = &self.media
-                        && (transition || prev_secs != self.state.position.as_secs())
-                    {
-                        media.publish(self);
+                    if transition || prev_secs != self.state.position.as_secs() {
+                        self.publish_media();
                     }
                     if transition && self.tray.is_some() {
                         let tooltip = self.tray_tooltip();
@@ -394,15 +567,14 @@ impl Player {
         let transition =
             playback != self.playback || poll_track_changed || before.track != self.state.track;
         let changed = before != self.state || transition;
+        self.sync_time_labels();
         let media_changed = before.track != self.state.track
             || before.position != self.state.position
             || before.volume != self.state.volume
             || before.shuffle != self.state.shuffle
             || transition;
-        if let Some(media) = &self.media
-            && (refresh || transition || media_changed)
-        {
-            media.publish(self);
+        if refresh || transition || media_changed {
+            self.publish_media();
         }
         if self.tray.is_some() && (transition || before_hidden != self.hidden || tray_refresh) {
             let tooltip = self.tray_tooltip();
@@ -415,7 +587,12 @@ impl Player {
             }
         }
         if let Some(closing) = &self.closing {
-            if self.saving == SaveState::Idle && !closing.audio && !closing.media && !closing.tray {
+            if self.saving == SaveState::Idle
+                && self.tag_cache_saving == SaveState::Idle
+                && !closing.audio
+                && !closing.media
+                && !closing.tray
+            {
                 return iced::exit();
             }
             return task;
@@ -449,12 +626,25 @@ impl Player {
                         if self.engine.is_some() {
                             self.send(AudioCommand::SetVolume(self.state.volume));
                             self.apply_eq();
+                            self.sync_replay_gain();
+                        }
+                        if let Some(launch) = self.pending_open.take() {
+                            return self.library.open_external(launch, self.state.tag_cache);
                         }
                         if let Some(root) = self.state.root_folder.clone() {
-                            return self.library.scan(root, self.state.selected_folder.clone());
+                            return self.library.scan(
+                                root,
+                                self.state.selected_folder.clone(),
+                                self.state.tag_cache,
+                            );
                         }
                     }
-                    Err(error) => self.error = Some(error),
+                    Err(error) => {
+                        self.error = Some(error);
+                        if let Some(launch) = self.pending_open.take() {
+                            return self.library.open_external(launch, self.state.tag_cache);
+                        }
+                    }
                 }
             }
             Message::Output(result) => {
@@ -468,11 +658,17 @@ impl Player {
                     match result {
                         Ok(engine) => {
                             self.output_failed = false;
+                            self.applied_replay_gain = 1.0;
                             engine.set_eq(&self.state.eq);
                             self.engine = Some(engine);
                             self.send(AudioCommand::SetVolume(self.state.volume));
+                            self.sync_replay_gain();
+                            if let Some(track) = self.pending_play.take() {
+                                return self.play_from(track);
+                            }
                         }
                         Err(error) => {
+                            self.pending_play = None;
                             self.output_failed = true;
                             self.error = Some(error);
                         }
@@ -480,6 +676,7 @@ impl Player {
                 }
             }
             Message::Open if self.restored && !self.library.picking && !self.library.scanning => {
+                self.context_menu = None;
                 self.library.picking = true;
                 return Task::perform(
                     async {
@@ -494,15 +691,121 @@ impl Player {
             }
             Message::Open => {}
             Message::Picked(path) => {
+                self.context_menu = None;
                 self.library.picking = false;
                 if let Some(path) = path {
-                    return self.library.scan(path, None);
+                    return self.library.scan(path, None, self.state.tag_cache);
+                }
+            }
+            Message::OpenPlaylist
+                if self.restored && !self.library.picking && !self.library.scanning =>
+            {
+                self.context_menu = None;
+                self.library.picking = true;
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Open playlist")
+                            .add_filter("Playlists", &["m3u8", "m3u"])
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    Message::PickedPlaylist,
+                );
+            }
+            Message::OpenPlaylist => {}
+            Message::PickedPlaylist(path) => {
+                self.context_menu = None;
+                self.library.picking = false;
+                if let Some(path) = path {
+                    return self.library.open_playlist(path, self.state.tag_cache);
+                }
+            }
+            Message::SavePlaylist
+                if self.restored
+                    && !self.library.picking
+                    && !self.library.scanning
+                    && !self.library.rows.is_empty() =>
+            {
+                self.context_menu = None;
+                self.library.picking = true;
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Save playlist")
+                            .set_file_name("playlist.m3u8")
+                            .add_filter("M3U8 Playlist", &["m3u8"])
+                            .add_filter("M3U Playlist", &["m3u"])
+                            .save_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    Message::PickedSavePlaylist,
+                );
+            }
+            Message::SavePlaylist => {}
+            Message::PickedSavePlaylist(dest) => {
+                self.context_menu = None;
+                self.library.picking = false;
+                if let Some(dest) = dest {
+                    let entries: Vec<PathBuf> = self.visible_tracks().cloned().collect();
+                    return worker(
+                        move || {
+                            Playlist::save(&dest, &entries, PlaylistPathMode::Relative)?;
+                            Ok(dest)
+                        },
+                        Message::PlaylistSaved,
+                    );
+                }
+            }
+            Message::PlaylistSaved(result) => {
+                if let Err(error) = result {
+                    self.error = Some(error);
+                }
+            }
+            Message::ExternalDrop(path) => {
+                self.drag_hover = false;
+                self.context_menu = None;
+                if self.queue.index_of(&path).is_some() {
+                    return self.play_from(path);
+                }
+                return self.library.open_external(path, self.state.tag_cache);
+            }
+            Message::ExternalOpened(request, result) => {
+                if request != self.library.request {
+                    return Task::none();
+                }
+                match result {
+                    Ok(ExternalOpen::Folder(listing) | ExternalOpen::Playlist(listing)) => {
+                        return self.install(request, Ok(listing));
+                    }
+                    Ok(ExternalOpen::Track { listing, track }) => {
+                        let task = self.install(request, Ok(listing));
+                        self.library.selected = Some(track.clone());
+                        if self.engine.is_some() {
+                            return Task::batch([task, self.play_from(track)]);
+                        }
+                        if self.opening_audio {
+                            self.pending_play = Some(track);
+                        }
+                        return task;
+                    }
+                    Err(error) => {
+                        self.library.scanning = false;
+                        self.error = Some(error);
+                    }
                 }
             }
             Message::Listed(request, result) => return self.install(request, result),
-            Message::Folder(path) => return self.library.select_folder(path),
+            Message::Folder(path) => {
+                self.context_menu = None;
+                return self.library.select_folder(path, self.state.tag_cache);
+            }
             Message::Tags(generation, batch, result) => {
-                return self.accept_tags(generation, batch, result);
+                let task = self.accept_tags(generation, batch, result);
+                self.sync_replay_gain();
+                return task;
             }
             Message::Cover(path, result) => {
                 self.library.loading_cover = false;
@@ -514,6 +817,7 @@ impl Player {
                         self.library.tags.insert(path.clone(), info);
                         self.library.list_revision = self.library.list_revision.wrapping_add(1);
                         self.library.covers.put(path, cover);
+                        self.sync_replay_gain();
                         if !self.library.filter.is_empty() {
                             self.refilter();
                         }
@@ -522,12 +826,58 @@ impl Player {
                 }
             }
             Message::Filter(query) => {
+                self.context_menu = None;
                 self.library.filter = query;
                 self.library.selected = None;
                 self.refilter();
                 return reset_scroll();
             }
             Message::Select(path) => self.library.selected = Some(path),
+            Message::PlayNext(path) => {
+                self.context_menu = None;
+                if library::playable(&path) {
+                    self.queue.enqueue_next(path);
+                    self.preload();
+                }
+            }
+            Message::QueuePlay(index) => {
+                if let Some(path) = self.queue.peek_upcoming(index).map(Path::to_owned) {
+                    self.sync_replay_gain_for(&path);
+                    if self.send(AudioCommand::Play(path.clone())) {
+                        self.queue.jump_to_upcoming(index);
+                        self.library.selected = Some(path.clone());
+                        return self.started(path, Duration::ZERO);
+                    }
+                }
+            }
+            Message::QueueRemove(index) => {
+                if self.queue.remove_upcoming(index).is_some() {
+                    self.preload();
+                }
+            }
+            Message::QueueMove(from, to) => {
+                if self.queue.move_upcoming(from, to) {
+                    self.preload();
+                }
+            }
+            Message::QueueClear => {
+                if self.queue.clear_upcoming() {
+                    self.preload();
+                }
+            }
+            Message::RevealTrack(path) => {
+                self.context_menu = None;
+                return worker(move || reveal_track_in_os(&path), Message::RevealDone);
+            }
+            Message::RevealDone(result) => {
+                if let Err(error) = result {
+                    self.error = Some(error);
+                }
+            }
+            Message::CopyPath(path) => {
+                self.context_menu = None;
+                return iced::clipboard::write(path.to_string_lossy().into_owned());
+            }
             Message::Activate => {
                 let selected = self
                     .visible_tracks()
@@ -538,7 +888,10 @@ impl Player {
                     return self.play_from(path);
                 }
             }
-            Message::PlayFrom(path) => return self.play_from(path),
+            Message::PlayFrom(path) => {
+                self.context_menu = None;
+                return self.play_from(path);
+            }
             Message::Previous => return self.navigate(false),
             Message::Next => return self.navigate(true),
             Message::Toggle if self.playback == PlaybackState::Playing => self.pause(),
@@ -555,6 +908,10 @@ impl Player {
                 self.preload();
             }
             Message::Repeat => self.cycle_repeat(),
+            Message::CycleReplayGain => {
+                self.state.replay_gain = self.state.replay_gain.next();
+                self.sync_replay_gain();
+            }
             Message::Preview(seconds) => {
                 self.preview = Duration::try_from_secs_f32(seconds).ok();
             }
@@ -682,6 +1039,7 @@ impl Player {
                 }
             }
             Message::WindowClose => {
+                self.context_menu = None;
                 if self.tray.is_some() && self.window.is_some() {
                     return self.hide_window();
                 }
@@ -698,15 +1056,74 @@ impl Player {
                     return self.save();
                 }
             }
+            Message::TagCacheSaved(_result) => {
+                let pending = self.tag_cache_saving == SaveState::Dirty;
+                self.tag_cache_saving = SaveState::Idle;
+                if pending && self.state.tag_cache {
+                    return self.save_tag_cache();
+                }
+            }
             Message::Close => return self.close(),
             Message::AudioClosed => {
                 if let Some(closing) = &mut self.closing {
                     closing.audio = false;
                 }
             }
-            Message::ToggleEq | Message::Collapse(_) | Message::FocusFilter | Message::Dismiss => {}
+            Message::ToggleEq
+            | Message::ToggleQueue
+            | Message::Collapse(_)
+            | Message::FocusFilter
+            | Message::Dismiss
+            | Message::ExternalHover(_)
+            | Message::OpenTrackMenu(..)
+            | Message::CloseTrackMenu
+            | Message::NavigateList(_) => {}
         }
         Task::none()
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Row indices fit cleanly inside f32 scroll offsets"
+    )]
+    fn navigate_list(&mut self, nav: TrackNav) -> Task<Message> {
+        const PAGE_ROWS: usize = 10;
+        let len = self.library.rows.len();
+        if len == 0 {
+            return Task::none();
+        }
+        let anchor = self
+            .library
+            .selected
+            .as_deref()
+            .or(self.state.track.as_deref());
+        let current = anchor.and_then(|target| {
+            self.library
+                .rows
+                .iter()
+                .position(|&row| self.library.tracks[row].path == target)
+        });
+        let target = match nav {
+            TrackNav::Home => 0,
+            TrackNav::End => len - 1,
+            TrackNav::PageUp => current.unwrap_or(0).saturating_sub(PAGE_ROWS),
+            TrackNav::PageDown => {
+                current.map_or(PAGE_ROWS.min(len - 1), |i| (i + PAGE_ROWS).min(len - 1))
+            }
+        };
+        let path = self.library.tracks[self.library.rows[target]].path.clone();
+        self.library.selected = Some(path);
+        match nav {
+            TrackNav::Home => operation::snap_to(TRACKS, operation::RelativeOffset::START),
+            TrackNav::End => operation::snap_to_end(TRACKS),
+            TrackNav::PageUp | TrackNav::PageDown => operation::scroll_to(
+                TRACKS,
+                operation::AbsoluteOffset {
+                    x: None,
+                    y: Some(target as f32 * lists::ROW),
+                },
+            ),
+        }
     }
 
     fn apply_eq(&self) {
@@ -739,6 +1156,49 @@ impl Player {
         }
     }
 
+    fn sync_time_labels(&mut self) {
+        let pos = self.preview.unwrap_or(self.state.position);
+        let pos_secs = pos.as_secs();
+        if self.pos_label.0 != pos_secs {
+            self.pos_label.0 = pos_secs;
+            self.pos_label.1.clear();
+            view::write_time(&mut self.pos_label.1, pos);
+        }
+        let dur = self.duration().unwrap_or_default();
+        let dur_secs = dur.as_secs();
+        if self.dur_label.0 != dur_secs {
+            self.dur_label.0 = dur_secs;
+            self.dur_label.1.clear();
+            view::write_time(&mut self.dur_label.1, dur);
+        }
+    }
+
+    fn publish_media(&mut self) {
+        if let Some(media) = &mut self.media {
+            let track = self.state.track.as_deref();
+            let tags = track.and_then(|path| self.library.tags.get(path));
+            let duration = self
+                .engine_duration
+                .or_else(|| tags.and_then(|tag| tag.duration));
+            let cover = track
+                .and_then(|path| self.library.covers.peek(path))
+                .and_then(Option::as_ref)
+                .map(|cached| (cached.hash, &cached.png));
+            media.publish(&media::Snapshot {
+                track,
+                tags,
+                duration,
+                cover,
+                playback: self.playback,
+                position: self.state.position,
+                #[cfg(target_os = "linux")]
+                volume: f64::from(self.state.volume),
+                #[cfg(target_os = "macos")]
+                shuffle: self.state.shuffle,
+            });
+        }
+    }
+
     fn tray_tooltip(&self) -> String {
         let title = self.state.track.as_ref().map(|path| {
             self.library
@@ -760,6 +1220,31 @@ impl Player {
         self.saving = SaveState::Writing;
         let state = self.state.clone();
         worker(move || Ok(state.save()?), Message::Saved)
+    }
+
+    pub(crate) fn save_tag_cache(&mut self) -> Task<Message> {
+        let Some(dir) = self.library.tag_cache_dir.clone() else {
+            self.tag_cache_dirty = false;
+            return Task::none();
+        };
+        if self.tag_cache_saving != SaveState::Idle {
+            self.tag_cache_saving = SaveState::Dirty;
+            return Task::none();
+        }
+        self.tag_cache_dirty = false;
+        self.tag_cache_saving = SaveState::Writing;
+        let slot = Arc::clone(&self.library.tag_cache);
+        worker(
+            move || {
+                if let Ok(guard) = slot.lock()
+                    && let Some(cache) = guard.as_ref()
+                {
+                    cache.save_to(&dir)?;
+                }
+                Ok(())
+            },
+            Message::TagCacheSaved,
+        )
     }
 
     fn release_audio(engine: Arc<dyn Audio>) -> Task<Message> {
@@ -798,6 +1283,10 @@ impl Player {
     }
 
     fn close(&mut self) -> Task<Message> {
+        self.context_menu = None;
+        self.library
+            .active_generation
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
         let tray = self.tray.take();
         self.closing = Some(Closing {
             audio: self.opening_audio || self.engine.is_some(),
@@ -818,6 +1307,10 @@ impl Player {
         }
         if self.restored {
             tasks.push(self.save());
+            if self.tag_cache_dirty && self.state.tag_cache && self.library.tag_cache_dir.is_some()
+            {
+                tasks.push(self.save_tag_cache());
+            }
         }
         Task::batch(tasks)
     }

@@ -1,12 +1,12 @@
 use std::{
-    io,
+    collections::HashMap,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use walkdir::WalkDir;
-
-use crate::CoreError;
+use crate::{CoreError, FileStamp};
 
 /// One directory with its immediate subfolders and track paths in natural order.
 #[derive(Debug, Default)]
@@ -95,6 +95,38 @@ fn leading_number(name: &str) -> u32 {
     name[..digits].parse().unwrap_or(u32::MAX)
 }
 
+struct SortEntry {
+    path: PathBuf,
+    file_name: OsString,
+    leading: u32,
+    lower: String,
+}
+
+impl SortEntry {
+    fn new(path: PathBuf, file_name: OsString) -> Self {
+        let lossy = file_name.to_string_lossy();
+        let leading = leading_number(&lossy);
+        let lower = if lossy.is_ascii() {
+            lossy.to_ascii_lowercase()
+        } else {
+            lossy.to_lowercase()
+        };
+        Self {
+            path,
+            file_name,
+            leading,
+            lower,
+        }
+    }
+
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.leading
+            .cmp(&other.leading)
+            .then_with(|| natord::compare(&self.lower, &other.lower))
+            .then_with(|| self.file_name.cmp(&other.file_name))
+    }
+}
+
 pub struct FolderScanner;
 
 impl FolderScanner {
@@ -103,39 +135,65 @@ impl FolderScanner {
     /// # Errors
     /// Returns the failing path if the root is not a directory or traversal fails.
     pub fn scan(root: &Path) -> Result<Folder, CoreError> {
+        Self::scan_dir(root, None)
+    }
+
+    /// Scans by extension alone and collects modification time and file size
+    /// stamps for every supported file discovered.
+    ///
+    /// # Errors
+    /// Returns the failing path if the root is not a directory or traversal fails.
+    pub fn scan_with_stamps(
+        root: &Path,
+    ) -> Result<(Folder, HashMap<PathBuf, FileStamp>), CoreError> {
+        let mut stamps = HashMap::new();
+        let folder = Self::scan_dir(root, Some(&mut stamps))?;
+        Ok((folder, stamps))
+    }
+
+    fn scan_dir(
+        root: &Path,
+        mut stamps: Option<&mut HashMap<PathBuf, FileStamp>>,
+    ) -> Result<Folder, CoreError> {
         let mut folder = Folder {
             path: root.to_owned(),
             ..Folder::default()
         };
-        let entries = WalkDir::new(root).max_depth(1).sort_by(|a, b| {
-            let (a, b) = (a.file_name(), b.file_name());
-            let (left, right) = (a.to_string_lossy(), b.to_string_lossy());
-            leading_number(&left)
-                .cmp(&leading_number(&right))
-                .then_with(|| natord::compare_ignore_case(&left, &right))
-                .then_with(|| a.cmp(b))
-        });
+        let entries = fs::read_dir(root).map_err(|source| CoreError::io(root, source))?;
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
 
         for entry in entries {
-            let entry = entry.map_err(|error| CoreError::Io {
-                path: error.path().unwrap_or(root).to_owned(),
-                source: error.into(),
-            })?;
-            if entry.depth() == 0 {
-                if !entry.file_type().is_dir() {
-                    return Err(CoreError::Io {
-                        path: entry.into_path(),
-                        source: io::ErrorKind::NotADirectory.into(),
-                    });
+            let entry = entry.map_err(|source| CoreError::io(root, source))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|source| CoreError::io(&path, source))?;
+            if file_type.is_dir() {
+                dirs.push(SortEntry::new(path, entry.file_name()));
+            } else if file_type.is_file() && supported(&path) {
+                if let Some(map) = stamps.as_deref_mut()
+                    && let Some(stamp) = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| FileStamp::from_metadata(&m))
+                {
+                    map.insert(path.clone(), stamp);
                 }
-            } else if entry.file_type().is_dir() {
-                let child = Self::scan(entry.path())?;
-                folder.track_count += child.track_count;
-                folder.children.push(child);
-            } else if entry.file_type().is_file() && supported(entry.path()) {
-                folder.tracks.push(entry.into_path());
-                folder.track_count += 1;
+                files.push(SortEntry::new(path, entry.file_name()));
             }
+        }
+
+        dirs.sort_by(SortEntry::cmp_key);
+        files.sort_by(SortEntry::cmp_key);
+
+        folder.tracks = files.into_iter().map(|entry| entry.path).collect();
+        folder.track_count = folder.tracks.len();
+        folder.children.reserve(dirs.len());
+        for dir in dirs {
+            let child = Self::scan_dir(&dir.path, stamps.as_deref_mut())?;
+            folder.track_count += child.track_count;
+            folder.children.push(child);
         }
         Ok(folder)
     }
@@ -303,5 +361,45 @@ mod tests {
                 matches!(FolderScanner::scan(&root), Err(CoreError::Io {path, ..}) if path == root)
             );
         }
+    }
+
+    #[test]
+    fn bench_folder_scanner_scan() {
+        use std::time::Instant;
+
+        #[cfg(debug_assertions)]
+        const ITERS: u32 = 1;
+        #[cfg(not(debug_assertions))]
+        const ITERS: u32 = 5;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for album in 0..50 {
+            let album_dir = root.join(format!("Album {album:02}"));
+            fs::create_dir(&album_dir).unwrap();
+            for track in 1..=40 {
+                let name = if track % 2 == 0 {
+                    format!("{track:02} Track.mp3")
+                } else {
+                    format!("{track:02} Track.FLAC")
+                };
+                fs::write(album_dir.join(name), []).unwrap();
+            }
+            fs::write(album_dir.join("cover.png"), []).unwrap();
+        }
+        let warm = FolderScanner::scan(root).unwrap();
+        assert_eq!(warm.track_count, 2_000);
+
+        let start = Instant::now();
+        for _ in 0..ITERS {
+            let scanned = FolderScanner::scan(root).unwrap();
+            assert_eq!(scanned.track_count, 2_000);
+            std::hint::black_box(scanned);
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "FolderScanner::scan bench ({ITERS} iters, 50 albums, 2000 tracks): {:.2} ms/scan",
+            elapsed.as_secs_f64() * 1000.0 / f64::from(ITERS)
+        );
     }
 }

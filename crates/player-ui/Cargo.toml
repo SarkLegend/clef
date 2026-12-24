@@ -9,6 +9,9 @@ publish.workspace = true
 name = "clef"
 path = "src/main.rs"
 
+[features]
+wgpu = ["iced/wgpu"]
+
 [dependencies]
 audio-engine = { path = "../audio-engine" }
 iced = { workspace = true, features = ["advanced", "image-without-codecs", "svg", "tokio"] }

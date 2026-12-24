@@ -235,3 +235,88 @@ fn rejects_broken_audio_and_reports_its_path() {
         matches!(read_track(&path), Err(CoreError::Metadata {path: failed, ..}) if failed == path)
     );
 }
+
+#[test]
+fn parses_replay_gain_tags_and_ignores_invalid_values() {
+    use crate::{ReplayGain, ReplayGainMode};
+    use lofty::tag::{ItemKey, ItemValue, TagItem};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rg.wav");
+    write_wav(&path, 44100);
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.insert(TagItem::new(
+        ItemKey::ReplayGainTrackGain,
+        ItemValue::Text(" -6.50 dB ".into()),
+    ));
+    tag.insert(TagItem::new(
+        ItemKey::ReplayGainTrackPeak,
+        ItemValue::Text("0.985".into()),
+    ));
+    tag.insert(TagItem::new(
+        ItemKey::ReplayGainAlbumGain,
+        ItemValue::Text("+3.0 db".into()),
+    ));
+    tag.insert(TagItem::new(
+        ItemKey::ReplayGainAlbumPeak,
+        ItemValue::Text("0.80".into()),
+    ));
+    tag.save_to_path(&path, WriteOptions::default()).unwrap();
+
+    let entry = read_track(&path).unwrap();
+    assert_eq!(
+        entry.metadata.replay_gain,
+        ReplayGain {
+            track_gain_db: Some(-6.5),
+            track_peak: Some(0.985),
+            album_gain_db: Some(3.0),
+            album_peak: Some(0.8),
+        }
+    );
+    assert_eq!(
+        TrackMetadata::read(&path).unwrap().replay_gain,
+        entry.metadata.replay_gain
+    );
+
+    // Off is unity; Track uses track gain; Album clamps by peak (1.0 / 0.8 = 1.25 < 10^(3/20)).
+    assert_eq!(
+        entry.metadata.replay_gain.linear_gain(ReplayGainMode::Off),
+        1.0
+    );
+    let expected_track = 10_f32.powf(-6.5 / 20.0);
+    assert!(
+        (entry
+            .metadata
+            .replay_gain
+            .linear_gain(ReplayGainMode::Track)
+            - expected_track)
+            .abs()
+            < 1e-5
+    );
+    assert!(
+        (entry
+            .metadata
+            .replay_gain
+            .linear_gain(ReplayGainMode::Album)
+            - 1.25)
+            .abs()
+            < 1e-5
+    );
+
+    // Fallback when one mode's tag is missing.
+    let album_only = ReplayGain {
+        album_gain_db: Some(-6.0),
+        album_peak: Some(1.0),
+        ..ReplayGain::default()
+    };
+    let expected_album = 10_f32.powf(-6.0 / 20.0);
+    assert!((album_only.linear_gain(ReplayGainMode::Track) - expected_album).abs() < 1e-5);
+
+    // Malformed / out-of-range values are ignored.
+    assert_eq!(parse_gain_db("abc"), None);
+    assert_eq!(parse_gain_db("99 dB"), None);
+    assert_eq!(parse_gain_db("NaN dB"), None);
+    assert_eq!(parse_peak("0.0"), None);
+    assert_eq!(parse_peak("-1.0"), None);
+    assert_eq!(parse_peak("15.0"), None);
+}

@@ -49,7 +49,12 @@ impl Status {
     }
 }
 
+const PUMP_BATCH: usize = 1024;
+
 pub(crate) struct Pipeline {
+    #[cfg(test)]
+    pub(crate) writer: Writer,
+    #[cfg(not(test))]
     writer: Writer,
     events: Sender<(u64, AudioEvent)>,
     generation: u64,
@@ -62,7 +67,10 @@ pub(crate) struct Pipeline {
     next: Option<Track>,
     // Absolute output frame where the successor starts, once queued.
     next_at: Option<u64>,
+    volume: f32,
+    replay_gain: f32,
     exhausted: bool,
+    scratch: Box<[[f32; 2]]>,
 }
 
 impl Pipeline {
@@ -95,7 +103,10 @@ impl Pipeline {
                 offset: Duration::ZERO,
                 next: None,
                 next_at: None,
+                volume: 1.0,
+                replay_gain: 1.0,
                 exhausted: false,
+                scratch: vec![[0.0; 2]; PUMP_BATCH].into_boxed_slice(),
             },
             output,
         )
@@ -119,7 +130,7 @@ impl Pipeline {
                 track: self.current.as_ref().map(|t| t.path.clone()),
                 position: self.offset,
                 duration: self.current.as_ref().and_then(|t| t.duration),
-                volume: self.writer.clock.volume(),
+                volume: self.volume,
             },
             origin: self.origin,
             clock: self.writer.clock.clone(),
@@ -180,10 +191,10 @@ impl Pipeline {
     }
 
     pub fn rebuild(&mut self, new_rate: u32, capacity: usize) -> Result<Output, AudioError> {
-        let volume = self.writer.clock.volume();
+        let combined_gain = self.volume * self.replay_gain;
         let eq = self.writer.eq.clone();
         let position = self.current_position();
-        let (writer, mut output) = Writer::with_shared(capacity, self.rate, volume, eq);
+        let (writer, mut output) = Writer::with_shared(capacity, self.rate, combined_gain, eq);
         output.set_sample_rate(new_rate);
         self.writer = writer;
         self.rate = new_rate;
@@ -270,7 +281,15 @@ impl Pipeline {
                 if !(0.0..=1.0).contains(&gain) {
                     return Err(AudioError::InvalidVolume(gain));
                 }
-                self.writer.set_volume(gain);
+                self.volume = gain;
+                self.writer.set_gain(self.volume * self.replay_gain);
+            }
+            AudioCommand::SetReplayGain(gain) => {
+                if !gain.is_finite() || !(0.0..=10.0).contains(&gain) {
+                    return Err(AudioError::InvalidReplayGain(gain));
+                }
+                self.replay_gain = gain;
+                self.writer.set_gain(self.volume * self.replay_gain);
             }
             AudioCommand::PreloadNext(path) if self.current.is_some() && self.next_at.is_none() => {
                 self.next = None;
@@ -331,7 +350,7 @@ impl Pipeline {
         if self.current.is_none() || self.exhausted {
             return false;
         }
-        let count = self.writer.vacant().min(1024);
+        let count = self.writer.vacant().min(PUMP_BATCH);
         let mut remaining = count;
         while remaining != 0 {
             let track = if self.next_at.is_some() {
@@ -340,18 +359,21 @@ impl Pipeline {
                 &mut self.current
             };
             let Some(track) = track else { return false };
-            match track.next_frame() {
-                Ok(Some(frame)) => {
-                    self.writer.push(frame);
-                    remaining -= 1;
-                }
-                Ok(None) if self.next_at.is_none() && self.next.is_some() => {
+            match track.fill_frames(&mut self.scratch[..remaining]) {
+                Ok(0) if self.next_at.is_none() && self.next.is_some() => {
                     self.next_at = Some(self.writer.written);
                 }
-                Ok(None) => {
+                Ok(0) => {
                     self.exhausted = true;
                     self.progress();
                     return false;
+                }
+                Ok(n) => {
+                    let pushed = self.writer.push_slice(&self.scratch[..n]);
+                    remaining -= pushed;
+                    if pushed == 0 {
+                        break;
+                    }
                 }
                 Err(error) => {
                     self.fail(error);
