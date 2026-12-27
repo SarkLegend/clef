@@ -459,3 +459,6 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
   No app code, `Cargo.toml`, or `Cargo.lock` changed. Release packaging remains Windows static-CRT (`Clef.exe` + `Clef-wgpu.exe`) to match `README.md`; Linux/macOS CI jobs and live GitHub Actions execution remain unverified locally.
 
 - **2026-12-27 — v0.3.2 release prep.** Bumped `[workspace.package] version` to `0.3.2` in `Cargo.toml` (updating `Cargo.lock`) and synced the test summary count (`177` passed, `1` ignored) in `README.md` for committing M17–M19 and tagging `v0.3.2`.
+
+- **2026-12-27 — v0.3.2 published.** Pushed `main` (`fb8496d`) and tag `v0.3.2` as `SarkLegend`. GitHub Actions `Release` (`#52145033251`) published `Clef.exe` (`8,368,128 B`, SHA-256 `0170449ab49097ce49f4ce8e537a70fa587d2af82d367b379d04327a24d3cc3d`), `Clef-wgpu.exe` (`11,256,832 B`, SHA-256 `d963d7ac844f7cf0812aff72423933b6f66063ad2b424dafeb7218d80cc87eb7`), and `SHA256SUMS.txt`. Updated local `C:\slark\Clef.exe` from the release (SHA-256 verified) plus the badge and size table in `README.md`.
+  Note: `CI` (`#52145033153`) passed on `windows-latest`; `ubuntu-latest` and `macos-latest` passed `cargo check` and hit 3 `dead_code` Clippy warnings in Windows-only tray code (`main.rs:191`, `tray.rs:5,23`).

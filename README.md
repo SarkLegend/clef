@@ -6,7 +6,7 @@
 [![Iced 0.14](https://img.shields.io/badge/Iced-0.14-3B82F6.svg)](https://iced.rs/)
 [![Platform](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-x64-0078D6.svg)](#requirements)
 [![Database / WebView](https://img.shields.io/badge/DB%20%2F%20WebView-Zero-2ea44f.svg)](#architecture)
-[![Portable Binary](https://img.shields.io/badge/Clef.exe-7.94%20MiB-1f6feb.svg)](#quick-start)
+[![Portable Binary](https://img.shields.io/badge/Clef.exe-7.98%20MiB-1f6feb.svg)](#quick-start)
 
 Clef browses local folders directly from the filesystem, decodes audio on a dedicated Symphonia thread into a lock-free `ringbuf` SPSC buffer, and renders a dark native Iced interface with zero database, zero webview, zero JavaScript, and zero WebAssembly.
 
@@ -140,6 +140,7 @@ Clef keeps `[profile.release]` at `opt-level = "z"` (`lto = "fat"`, `codegen-uni
 | M14 | 8,323,584 B (7.94 MiB) | `.m3u`/`.m3u8` playlists, queue drawer, optional binary `TagCache`, split test modules |
 | M15 (`v0.3.0`) | 8,323,584 B (7.94 MiB) | Opt-in `--features wgpu` (`11,210,240 B` / `10.69 MiB` with `tiny-skia` fallback); default stays `tiny-skia` |
 | M16 (`v0.3.1`) | 8,325,632 B (7.94 MiB) | Live playlist search updates, clear filter button, and jump to current track |
+| M17–M19 (`v0.3.2`) | 8,368,128 B (7.98 MiB) | Gapless ReplayGain boundary sync, centralized `formats.rs`, Unicode filter & intra-root drop polish, CI/release workflows (`Clef-wgpu.exe`: `11,256,832 B` / `10.74 MiB`) |
 
 - **5,000-track headless scroll (release, default `tiny-skia`):** `5.89 ms/frame` average across 60 frames (`1060x680@1.0x`, including offscreen readback).
 - **Warm `TagCache` reload (release):** `27.7 ms` (5,000 tracks) / `110.8 ms` (20,000 tracks) — 8.5× faster than cold parallel tag loading.
