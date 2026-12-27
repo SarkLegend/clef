@@ -462,3 +462,5 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 
 - **2026-12-27 — v0.3.2 published.** Pushed `main` (`fb8496d`) and tag `v0.3.2` as `SarkLegend`. GitHub Actions `Release` (`#52145033251`) published `Clef.exe` (`8,368,128 B`, SHA-256 `0170449ab49097ce49f4ce8e537a70fa587d2af82d367b379d04327a24d3cc3d`), `Clef-wgpu.exe` (`11,256,832 B`, SHA-256 `d963d7ac844f7cf0812aff72423933b6f66063ad2b424dafeb7218d80cc87eb7`), and `SHA256SUMS.txt`. Updated local `C:\slark\Clef.exe` from the release (SHA-256 verified) plus the badge and size table in `README.md`.
   Note: `CI` (`#52145033153`) passed on `windows-latest`; `ubuntu-latest` and `macos-latest` passed `cargo check` and hit 3 `dead_code` Clippy warnings in Windows-only tray code (`main.rs:191`, `tray.rs:5,23`).
+
+- **2026-12-27 — CI Windows-only.** Removed `ubuntu-latest` and `macos-latest` from `.github/workflows/ci.yml` (and synced `README.md`) because CI/releases target Windows only.
