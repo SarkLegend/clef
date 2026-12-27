@@ -211,6 +211,14 @@ fn shortcuts_cover_eq_mute_and_volume_stepping_and_respect_focus() {
     };
     assert!(matches!(
         key_event(
+            Key::Character("j".into()),
+            Modifiers::COMMAND,
+            event::Status::Captured
+        ),
+        Some(Message::NavigateList(crate::TrackNav::Current))
+    ));
+    assert!(matches!(
+        key_event(
             Key::Character("e".into()),
             Modifiers::CTRL,
             event::Status::Captured

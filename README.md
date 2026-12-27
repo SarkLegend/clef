@@ -56,6 +56,9 @@ Clef browses local folders directly from the filesystem, decodes audio on a dedi
 | `Ctrl+U` / `Cmd+U` | Toggle queue drawer |
 | `Ctrl+O` / `Cmd+O` | Open folder |
 | `Ctrl+F` / `Cmd+F` | Focus quick filter |
+| `Ctrl+J` / `Cmd+J` | Jump to the current track if it appears in the list |
+
+Click the cover art to jump to the current track without changing the filter or queue. Playlist search results update as tags load. Click **×** beside the filter to show the full list again.
 
 ---
 
@@ -113,7 +116,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All 162 tests pass with 1 ignored HiDPI benchmark (`49` `audio-engine`, `54` `player-core`, `59` `player-ui`).
+All 167 tests pass with 1 ignored HiDPI benchmark (`49` `audio-engine`, `54` `player-core`, `64` `player-ui`).
 
 ---
 
@@ -131,6 +134,7 @@ Clef keeps `[profile.release]` at `opt-level = "z"` (`lto = "fat"`, `codegen-uni
 | M13 (`v0.2.0`) | 8,227,840 B (7.85 MiB) | ReplayGain, 16-tap windowed-sinc resampler, CLI/drop open, context menu, media cover art, list navigation |
 | M14 | 8,323,584 B (7.94 MiB) | `.m3u`/`.m3u8` playlists, queue drawer, optional binary `TagCache`, split test modules |
 | M15 (`v0.3.0`) | 8,323,584 B (7.94 MiB) | Opt-in `--features wgpu` (`11,210,240 B` / `10.69 MiB` with `tiny-skia` fallback); default stays `tiny-skia` |
+| M16 (`v0.3.1`) | 8,325,632 B (7.94 MiB) | Live playlist search updates, clear filter button, and jump to current track |
 
 - **5,000-track headless scroll (release, default `tiny-skia`):** `5.89 ms/frame` average across 60 frames (`1060x680@1.0x`, including offscreen readback).
 - **Warm `TagCache` reload (release):** `27.7 ms` (5,000 tracks) / `110.8 ms` (20,000 tracks) — 8.5× faster than cold parallel tag loading.

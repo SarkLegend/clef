@@ -206,6 +206,44 @@ fn playlist_load_and_save_preserve_order_and_report_missing_entries() {
 }
 
 #[test]
+fn playlist_filter_picks_up_late_tags_in_playlist_order_without_restarting() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("02.wav");
+    let second = dir.path().join("01.wav");
+    write_wav(&first, 8000);
+    write_wav(&second, 8000);
+    let playlist = dir.path().join("mix.m3u8");
+    fs::write(&playlist, "02.wav\n01.wav\n").unwrap();
+
+    let (mut player, output) = player();
+    let opened = worker_result(player.update(Message::PickedPlaylist(Some(playlist))));
+    send(&mut player, opened);
+    send(&mut player, Message::Play);
+    let _ = output.take();
+    send(&mut player, Message::Filter("north line".into()));
+    assert!(player.library.rows.is_empty());
+    assert_eq!(output.take(), [AudioCommand::CancelPreload]);
+
+    let mut a = super::tags(&first.to_string_lossy());
+    a.track_number = Some(2);
+    let mut b = super::tags(&second.to_string_lossy());
+    b.track_number = Some(1);
+    let generation = player.library.request;
+    send(
+        &mut player,
+        Message::Tags(generation, 0..2, Ok(Arc::from([b, a]))),
+    );
+
+    assert_eq!(
+        player.visible_tracks().collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert_eq!(player.queue.current(), Some(first.as_path()));
+    assert_eq!(player.queue.peek_next(), Some(second.as_path()));
+    assert_eq!(output.take(), [AudioCommand::PreloadNext(second)]);
+}
+
+#[test]
 fn on_disk_tag_cache_hydrates_reopen_and_survives_corrupt_file() {
     let music_dir = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();

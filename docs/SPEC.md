@@ -41,7 +41,9 @@ Use a dark, minimal Iced window titled **Clef**, with an inline vector logo mark
 
 Keep `view()` pure and `update()` testable. Use `iced::Task` for the asynchronous folder picker and offload blocking filesystem and metadata work to workers. Render the track list and sidebar folder tree as custom virtualized widgets inside `scrollable` without `on_scroll` callbacks, caching width-fitted `Shaping::Auto` text paragraphs in bounded LRUs and static `svg::Handle` icons so scrolling emits zero Elm messages and avoids full-window clip-mask clears. Bound the cache of `image::Handle` values, retain loaded track tags across subfolder switches within the same root (capped at 50,000 entries), and retain root scan timestamps so intra-root folder switches also hydrate cached tags from `TagCache` without rereading files. Poll playback position through a `Subscription` only while playing, without cloning persisted state on idle ticks. Route media keys through the same messages as the UI and supply active album art to `souvlaki` via a single cleaned-up temp PNG rewritten only when the cover hash changes. On Linux, use the `rfd` `xdg-portal` backend without GTK3.
 
-Opening the root lists the whole library. Selecting a sidebar folder lists that folder and its descendants. The quick filter matches titles, artists, albums, filenames, and relative folder labels.
+Opening the root lists the whole library. Selecting a sidebar folder lists that folder and its descendants. The quick filter matches titles, artists, albums, filenames, and relative folder labels. When the filter contains text, a clear button restores the full list. Playlist matches and the playback queue update as tags arrive, preserving playlist order.
+
+Click the artwork or its placeholder to select and scroll to the current track. This action is available when the track belongs to the current results. It preserves the filter, queue, and playback position.
 
 | Shortcut | Action |
 | --- | --- |
@@ -55,3 +57,4 @@ Opening the root lists the whole library. Selecting a sidebar folder lists that 
 | Ctrl/Cmd+U | Toggle queue drawer |
 | Ctrl/Cmd+O | Open a folder |
 | Ctrl/Cmd+F | Focus the quick filter |
+| Ctrl/Cmd+J | Show the current track in the current results |

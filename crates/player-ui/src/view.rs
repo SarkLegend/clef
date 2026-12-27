@@ -14,7 +14,7 @@ use player_core::{
 };
 
 use crate::{
-    FILTER, Message, Player, TITLE, TRACKS,
+    FILTER, Message, Player, TITLE, TRACKS, TrackNav,
     icons::{
         ADD, DISMISS, DOWN, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, QUEUE, REPEAT, SHUFFLE, UP,
         VOLUME, icon, logo, record,
@@ -214,6 +214,15 @@ fn sidebar(player: &Player) -> Item<'_> {
             style.selection = color!(0x31_5e_56);
             style
         });
+    let mut filter = row![filter].spacing(4).align_y(Center);
+    if !player.library.filter.is_empty() {
+        filter = filter.push(icon_button(
+            &DISMISS,
+            "Clear filter",
+            Message::Filter(String::new()),
+            false,
+        ));
+    }
     let hint = |label: &'static str, key: &'static str| {
         row![
             text(label).width(Fill).size(12).color(MUTED),
@@ -286,6 +295,26 @@ fn header(player: &Player) -> Item<'_> {
             .center_y(98)
             .style(|_| surface(RAISED, 12.0))
             .into()
+    };
+    let art = if player.current_track_row().is_some() {
+        let hint = if cfg!(target_os = "macos") {
+            "Show current track (Cmd+J)"
+        } else {
+            "Show current track (Ctrl+J)"
+        };
+        tooltip(
+            button(art)
+                .padding(0)
+                .style(control(false, false))
+                .on_press(Message::NavigateList(TrackNav::Current)),
+            text(hint).size(12),
+            tooltip::Position::Bottom,
+        )
+        .style(|_| surface(RAISED, 5.0))
+        .padding(6)
+        .into()
+    } else {
+        art
     };
     let title: Cow<'_, str> = tags.and_then(|tag| tag.title.as_deref()).map_or_else(
         || path.map_or(Cow::Borrowed("Nothing playing"), |p| name_cow(p)),
@@ -493,7 +522,7 @@ fn main_panel(player: &Player) -> Item<'_> {
         .into()
 }
 
-fn transport(
+fn icon_button(
     data: &'static std::sync::LazyLock<iced::widget::svg::Handle>,
     label: &'static str,
     action: Message,
@@ -722,11 +751,11 @@ fn bottom(player: &Player) -> Item<'_> {
     };
     let shuffle = player.state.shuffle;
     let controls = row![
-        transport(&SHUFFLE, "Shuffle", Message::Shuffle(!shuffle), shuffle),
-        transport(&PREV, "Previous", Message::Previous, false),
-        transport(toggle, label, Message::Toggle, false),
-        transport(&NEXT, "Next", Message::Next, false),
-        transport(
+        icon_button(&SHUFFLE, "Shuffle", Message::Shuffle(!shuffle), shuffle),
+        icon_button(&PREV, "Previous", Message::Previous, false),
+        icon_button(toggle, label, Message::Toggle, false),
+        icon_button(&NEXT, "Next", Message::Next, false),
+        icon_button(
             repeat,
             mode,
             Message::Repeat,

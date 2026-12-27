@@ -334,6 +334,13 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 
 - **Recommendation:** Keep default `tiny-skia` + `x86-64` without PGO for compact size (~7.94 MiB) and universal CPU/GPU portability. Offer `wgpu` only as an opt-in build flag (`--features iced/wgpu`) for 1440p/4K HiDPI users — it is the only option delivering a meaningful speedup (1.49x at 1440p, 1.56x at 4K even including synchronous GPU-to-CPU screenshot readback) at the cost of +2.75 MiB and GPU driver dependencies. Skip `x86-64-v3` (1–3% gain, breaks pre-Haswell CPUs) and skip PGO (slightly slower on pixel-fill-bound `tiny-skia`, +2.2% size, complex multi-pass CI, 2,004 missing-function warnings).
 
+## M16 — Playlist search and track navigation
+
+- [x] M16.1 Refresh filtered playlists as tags arrive, preserving playlist order and keeping the upcoming track in sync. Skip unnecessary lowercase conversions in search.
+- [x] M16.2 Show a one-click clear action when the quick filter contains text.
+- [x] M16.3 Let listeners jump to the current track from the artwork or Ctrl/Cmd+J without changing the filter, queue, or playback.
+- [x] M16.4 Verify the v0.3.1 workspace, build the standalone Windows executable, and publish the tagged release on GitHub.
+
 ## Handoff Log
 
 - **2026-12-22 — M1.1–M1.2.** The workspace uses owned paths and absolute `Duration` positions. The audio crate defines messages and errors only.
@@ -412,3 +419,10 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 - **2026-12-24 — M15.** Added opt-in `wgpu = ["iced/wgpu"]` to `crates/player-ui/Cargo.toml` (keeping default builds strictly `tiny-skia` only via `iced_renderer 0.14.0` fallback when enabled; `Cargo.lock` added 29 dormant optional `wgpu 27.0.1` backend crates with zero upgrades), bumped workspace version to `0.3.0`, and documented the opt-in build flag and M12–M15 features in `README.md` and `docs/SPEC.md`. Left `symphonia/opt-simd` unchanged because `C:\MUsic` has only `.flac` (578 files) with no real local MP3/OGG/AAC fixtures or encoders, and verified `0` allocations across all 12 sample formats, live EQ, and ReplayGain in release mode.
   All four `/rust-verify-loop` checks plus `player-ui --features wgpu` check/clippy passed with zero warnings and 162 tests (49 audio, 54 core, 59 UI + 1 ignored HiDPI benchmark). Rebuilt standalone static-CRT `C:\slark\Clef.exe` (`tiny-skia` default) at `8,323,584` B (`0 B` delta vs M14 `8,323,584` B), SHA-256 `C3D357F2620EC2AAD4329A43CD1F560D29E3738153FC6F2CDE551BA9EC130678`; opt-in `--features wgpu` measured `11,210,240` B (`+2,886,656` B / `+34.68%`), SHA-256 `9687BC0D2DDACA5BF57F08E5925A3D1A145FAA1340E36221DAB5DCB0F7B5CC79`.
   Re-run the `symphonia/opt-simd` comparison once real entropy-coded MP3, OGG Vorbis, and M4A AAC-LC tracks are available locally (only `vorbis` and `aac` use `rustfft`). Committed M12–M15 on `main`, tagged `v0.3.0`, and published the release with default `Clef.exe` attached.
+
+- **2026-12-27 — M16.1–M16.3.** Playlist tag batches refresh matching rows without sorting. The clear button uses the existing filter action. Artwork and Ctrl/Cmd+J locate the current occurrence only within the visible results, including Play Next overrides.
+  For `été` over 100,000 mostly ASCII fields, the median matching time fell from 6.07 ms to 0.52 ms over 31 runs. All four checks passed with 167 tests and one ignored benchmark. The optional wgpu check and Clippy passed. Headless checks at 800×490 and 1060×680 verified clicks and scrolling. The existing sidebar leaves only 2.3 px for folders at minimum height.
+  Rebuilt the standalone Windows `Clef.exe` (8,325,632 bytes) and verified the previous build at `Clef-before-M16.exe`. No dependency or audio engine changes. Physical audio output was not tested.
+
+- **2026-12-27 — M16.4.** The `v0.3.1` release includes the playlist search and navigation changes. All four workspace checks passed with 167 tests and one ignored benchmark.
+  The standalone Windows x64 `Clef.exe` measures 8,325,632 bytes. Its SHA-256 is `20D389BA6AD6C28BCB5C8A2C3F5E1AF6802B6532A56F208298E429A6FF4F1584`.

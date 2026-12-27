@@ -103,6 +103,7 @@ fn worker<T: Send + 'static>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrackNav {
+    Current,
     Home,
     End,
     PageUp,
@@ -364,6 +365,9 @@ fn shortcut(event: iced::Event, status: event::Status, _: window::Id) -> Option<
                 return match key.as_ref() {
                     Key::Character(c) if c.eq_ignore_ascii_case("o") => Some(Message::Open),
                     Key::Character(c) if c.eq_ignore_ascii_case("f") => Some(Message::FocusFilter),
+                    Key::Character(c) if c.eq_ignore_ascii_case("j") => {
+                        Some(Message::NavigateList(TrackNav::Current))
+                    }
                     Key::Character(c) if c.eq_ignore_ascii_case("e") => Some(Message::ToggleEq),
                     Key::Character(c) if c.eq_ignore_ascii_case("u") => Some(Message::ToggleQueue),
                     _ => None,
@@ -1092,23 +1096,26 @@ impl Player {
         if len == 0 {
             return Task::none();
         }
-        let anchor = self
-            .library
-            .selected
-            .as_deref()
-            .or(self.state.track.as_deref());
-        let current = anchor.and_then(|target| {
-            self.library
-                .rows
-                .iter()
-                .position(|&row| self.library.tracks[row].path == target)
-        });
+        let current = || {
+            let target = self
+                .library
+                .selected
+                .as_ref()
+                .or(self.state.track.as_ref())?;
+            self.visible_tracks().position(|path| path == target)
+        };
         let target = match nav {
+            TrackNav::Current => {
+                let Some(row) = self.current_track_row() else {
+                    return Task::none();
+                };
+                row
+            }
             TrackNav::Home => 0,
             TrackNav::End => len - 1,
-            TrackNav::PageUp => current.unwrap_or(0).saturating_sub(PAGE_ROWS),
+            TrackNav::PageUp => current().unwrap_or(0).saturating_sub(PAGE_ROWS),
             TrackNav::PageDown => {
-                current.map_or(PAGE_ROWS.min(len - 1), |i| (i + PAGE_ROWS).min(len - 1))
+                current().map_or(PAGE_ROWS.min(len - 1), |i| (i + PAGE_ROWS).min(len - 1))
             }
         };
         let path = self.library.tracks[self.library.rows[target]].path.clone();
@@ -1116,7 +1123,7 @@ impl Player {
         match nav {
             TrackNav::Home => operation::snap_to(TRACKS, operation::RelativeOffset::START),
             TrackNav::End => operation::snap_to_end(TRACKS),
-            TrackNav::PageUp | TrackNav::PageDown => operation::scroll_to(
+            TrackNav::Current | TrackNav::PageUp | TrackNav::PageDown => operation::scroll_to(
                 TRACKS,
                 operation::AbsoluteOffset {
                     x: None,

@@ -363,11 +363,12 @@ pub(super) fn decode_cover(bytes: &[u8]) -> Option<CachedCover> {
 }
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_ascii() && haystack.is_ascii() {
-        return haystack
-            .as_bytes()
-            .windows(needle_lower.len())
-            .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    if haystack.is_ascii() {
+        return needle_lower.is_ascii()
+            && haystack
+                .as_bytes()
+                .windows(needle_lower.len())
+                .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
     haystack.to_lowercase().contains(needle_lower)
 }
@@ -551,6 +552,19 @@ impl Player {
             .map(|&index| &self.library.tracks[index].path)
     }
 
+    pub fn current_track_row(&self) -> Option<usize> {
+        let path = self.state.track.as_ref()?;
+        let library = &self.library;
+        // Prefer the playing occurrence in a playlist. Play Next can override the queue cursor.
+        let source = self
+            .queue
+            .current_index()
+            .and_then(|i| library.queued_rows.get(i))
+            .filter(|&&row| library.tracks[row].path == *path)
+            .or_else(|| library.queued_rows.get(self.queue.index_of(path)?))?;
+        library.rows.binary_search(source).ok()
+    }
+
     pub fn refilter(&mut self) {
         self.refresh_tracks(0..self.library.tracks.len(), false);
     }
@@ -709,6 +723,9 @@ impl Player {
     fn order_completed_folders(&mut self, batch: Range<usize>) {
         // Never reorder an explicit playlist.
         if self.library.active_playlist.is_some() {
+            if !self.library.filter.is_empty() {
+                self.refresh_tracks(batch, false);
+            }
             return;
         }
         // Only sort complete folders. Reordering an unread row could skip it

@@ -66,6 +66,18 @@ fn enormous_image_dimensions_are_rejected_before_thumbnailing() {
 }
 
 #[test]
+fn unicode_filter_matches_mixed_case_tags_and_skips_ascii_only_fields() {
+    let (mut player, _) = player();
+    let mut tag = tags("music/c.mp3");
+    tag.title = Some("ÉTÉ à Kyoto".into());
+    send(&mut player, Message::Tags(1, 0..4, Ok(Arc::from([tag]))));
+    for query in ["été", "KYOTO", "Été à"] {
+        send(&mut player, Message::Filter(query.into()));
+        assert_eq!(player.library.rows, [2]);
+    }
+}
+
+#[test]
 fn filtering_and_folder_changes_replace_the_successor_without_interrupting_playback() {
     let (mut player, output) = player();
     send(&mut player, Message::Filter("north line".into()));

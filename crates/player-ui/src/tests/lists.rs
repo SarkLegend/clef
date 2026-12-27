@@ -400,6 +400,90 @@ fn track_context_menu_opens_on_right_click_and_supports_play_next_and_dismiss() 
 }
 
 #[test]
+fn artwork_and_clear_filter_clicks_use_the_list_actions() {
+    let (mut player, output) = player();
+    send(&mut player, Message::PlayFrom("music/c.mp3".into()));
+    send(&mut player, Message::Filter(".mp3".into()));
+    let _ = output.take();
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view::view(&player),
+        iced::Size::new(1060.0, 680.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let release = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+        iced::mouse::Button::Left,
+    ));
+    for (x, y) in [(327.0, 93.0), (197.0, 185.0)] {
+        let _ = ui.update(
+            &[click_event(), release.clone()],
+            iced::mouse::Cursor::Available(iced::Point::new(x, y)),
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+    }
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::NavigateList(TrackNav::Current), Message::Filter(query)] if query.is_empty()
+    ));
+    drop(ui);
+    for message in messages {
+        send(&mut player, message);
+    }
+    assert_eq!(player.library.rows.len(), 5);
+    assert!(output.take().is_empty());
+}
+
+#[test]
+fn current_track_jump_respects_play_next_and_the_active_filter() {
+    let (mut player, output) = player();
+    let track = PathBuf::from("music/live/e.mp3");
+    let other = PathBuf::from("music/c.mp3");
+    send(&mut player, Message::Play);
+    send(&mut player, Message::PlayNext(track.clone()));
+    send(&mut player, Message::Next);
+    send(&mut player, Message::Select(other.clone()));
+    let _ = output.take();
+
+    let jump = Message::NavigateList(TrackNav::Current);
+    assert_eq!(player.current_track_row(), Some(4));
+    assert_eq!(player.update(jump.clone()).units(), 1);
+    assert_eq!(player.library.selected.as_ref(), Some(&track));
+    assert_eq!(player.queue.peek_next(), Some(other.as_path()));
+    assert!(output.take().is_empty());
+
+    send(&mut player, Message::Filter("c.mp3".into()));
+    send(&mut player, Message::Select(other.clone()));
+    let _ = output.take();
+    assert_eq!(player.update(jump).units(), 0);
+    assert_eq!(player.library.filter, "c.mp3");
+    assert_eq!(player.library.selected.as_ref(), Some(&other));
+    assert_eq!(player.state.track.as_ref(), Some(&track));
+    assert!(output.take().is_empty());
+}
+
+#[test]
+fn current_track_jump_prefers_the_playing_occurrence_in_a_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("repeat.m3u8");
+    std::fs::write(dir.path().join("a.mp3"), []).unwrap();
+    std::fs::write(dir.path().join("b.opus"), []).unwrap();
+    std::fs::write(&playlist, "a.mp3\nb.opus\na.mp3\n").unwrap();
+    let (mut player, _) = player();
+    let opened = super::worker_result(player.update(Message::PickedPlaylist(Some(playlist))));
+    send(&mut player, opened);
+    send(&mut player, Message::Play);
+    assert_eq!(player.current_track_row(), Some(0));
+    send(&mut player, Message::Next);
+    assert_eq!(player.current_track_row(), Some(2));
+    send(&mut player, Message::Filter("a.mp3".into()));
+    assert_eq!(player.current_track_row(), Some(1));
+}
+
+#[test]
 fn keyboard_track_list_navigation_moves_selection_and_respects_text_focus() {
     let key_event = |key: Key, status: event::Status| {
         shortcut(
