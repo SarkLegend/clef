@@ -35,7 +35,11 @@ pub enum AudioCommand {
     /// Set linear ReplayGain multiplier between 0.0 and 10.0.
     SetReplayGain(f32),
     /// Prepare a gapless transition without interrupting the current track.
-    PreloadNext(PathBuf),
+    PreloadNext {
+        path: PathBuf,
+        /// Linear ReplayGain multiplier between 0.0 and 10.0.
+        replay_gain: f32,
+    },
     /// Discard any preloaded next track without interrupting current playback.
     CancelPreload,
     /// Re-open the default audio output device after a stream failure.

@@ -171,7 +171,7 @@ impl FolderScanner {
                 .map_err(|source| CoreError::io(&path, source))?;
             if file_type.is_dir() {
                 dirs.push(SortEntry::new(path, entry.file_name()));
-            } else if file_type.is_file() && supported(&path) {
+            } else if file_type.is_file() && crate::is_browsable_path(&path) {
                 if let Some(map) = stamps.as_deref_mut()
                     && let Some(stamp) = entry
                         .metadata()
@@ -197,15 +197,6 @@ impl FolderScanner {
         }
         Ok(folder)
     }
-}
-
-fn supported(path: &Path) -> bool {
-    const EXTENSIONS: [&str; 6] = ["flac", "mp3", "wav", "ogg", "m4a", "opus"];
-    path.extension().is_some_and(|ext| {
-        EXTENSIONS
-            .iter()
-            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-    })
 }
 
 #[cfg(test)]

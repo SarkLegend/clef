@@ -5,9 +5,11 @@ use std::{
 
 use audio_engine::{AudioCommand, AudioEngine, AudioError, AudioEvent};
 use iced::Task;
-use player_core::{EqSettings, PlaybackSnapshot, PlaybackState, RepeatMode};
+use player_core::{
+    EqSettings, PlaybackSnapshot, PlaybackState, RepeatMode, is_opus_path, is_playable_path,
+};
 
-use crate::{Message, Player, library::playable};
+use crate::{Message, Player};
 
 /// The UI only needs nonblocking operations. Tests can supply a headless output.
 pub trait Audio: Send + Sync {
@@ -36,10 +38,20 @@ impl Audio for AudioEngine {
     }
 }
 
-#[derive(Default)]
 pub struct Preload {
     pub sent: Option<PathBuf>,
+    pub replay_gain: f32,
     retry: bool,
+}
+
+impl Default for Preload {
+    fn default() -> Self {
+        Self {
+            sent: None,
+            replay_gain: 1.0,
+            retry: false,
+        }
+    }
 }
 
 impl Player {
@@ -68,11 +80,8 @@ impl Player {
 
     pub fn play_from(&mut self, path: PathBuf) -> Task<Message> {
         let Some(index) = self.queue.index_of(&path) else {
-            if !playable(&path) {
-                let message = if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"))
-                {
+            if !is_playable_path(&path) {
+                let message = if is_opus_path(&path) {
                     "Opus playback is not supported yet. Supported formats: FLAC, MP3, WAV, OGG, and M4A."
                 } else {
                     "Playback supports FLAC, MP3, WAV, OGG, and M4A files."
@@ -153,7 +162,7 @@ impl Player {
                     }
                     return Task::none();
                 }
-                let first = self.visible_tracks().find(|p| playable(p)).cloned();
+                let first = self.visible_tracks().find(|p| is_playable_path(p)).cloned();
                 if let Some(path) = self.library.selected.clone().or(first) {
                     return self.play_from(path);
                 }
@@ -196,17 +205,24 @@ impl Player {
 
     pub fn preload(&mut self) {
         self.preload.retry = false;
-        if self.playback == PlaybackState::Stopped
-            || self.queue.peek_next() == self.preload.sent.as_deref()
+        if self.playback == PlaybackState::Stopped {
+            return;
+        }
+        let next = self.queue.peek_next();
+        let next_gain = next.map_or(1.0, |path| self.replay_gain_for(path));
+        if next == self.preload.sent.as_deref()
+            && (next.is_none() || next_gain.to_bits() == self.preload.replay_gain.to_bits())
         {
             return;
         }
         let Some(engine) = &self.engine else {
             return;
         };
-        let next = self.queue.peek_next();
         let result = if let Some(path) = next {
-            engine.send(AudioCommand::PreloadNext(path.to_owned()))
+            engine.send(AudioCommand::PreloadNext {
+                path: path.to_owned(),
+                replay_gain: next_gain,
+            })
         } else if self.state.track.is_some() {
             engine.send(AudioCommand::CancelPreload)
         } else {
@@ -215,6 +231,7 @@ impl Player {
         match result {
             Ok(()) => {
                 self.preload.sent = next.map(Path::to_owned);
+                self.preload.replay_gain = next_gain;
             }
             Err(AudioError::QueueFull) => self.preload.retry = true,
             Err(error) => self.error = Some(error.to_string()),
@@ -278,6 +295,12 @@ impl Player {
                     }
                 }
                 Ok(Some(AudioEvent::TrackChanged(path))) => {
+                    self.applied_replay_gain =
+                        if self.preload.sent.as_deref() == Some(path.as_path()) {
+                            self.preload.replay_gain
+                        } else {
+                            f32::NAN
+                        };
                     // A change of shuffle or repeat can arrive after the decoder
                     // has already buffered the old successor's first samples.
                     if self.queue.peek_next() != Some(&path) {
@@ -335,6 +358,7 @@ impl Player {
                         // failure from a superseded Play request is stale.
                         if self.preload.sent.as_ref() == Some(path) {
                             self.preload.sent = None;
+                            self.preload.replay_gain = 1.0;
                             self.error = Some(error.to_string());
                         }
                         continue;

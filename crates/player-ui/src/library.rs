@@ -17,14 +17,14 @@ use image::{ImageFormat, ImageReader, Limits};
 use lru::LruCache;
 use player_core::{
     FileStamp, Folder, FolderScanner, ListedTrack, MetadataCache, PlaybackState, Playlist,
-    QueueManager, TagCache, TrackMetadata, is_playlist_path,
+    QueueManager, TagCache, TrackMetadata, is_browsable_path, is_playable_path, is_playlist_path,
 };
 
 use crate::{Message, Player, UiError, worker};
 
 const BATCH: usize = 48;
 const ART_SIZE: u32 = 192;
-const MAX_CACHED_TAGS: usize = 50_000;
+pub(crate) const MAX_CACHED_TAGS: usize = 50_000;
 // Each cached handle owns at most 192 * 192 * 4 bytes, for 3.375 MiB total.
 fn cover_count() -> NonZeroUsize {
     NonZeroUsize::new(24).unwrap_or(NonZeroUsize::MIN)
@@ -117,7 +117,7 @@ impl Listing {
         let tracks: Vec<ListedTrack> = playlist
             .entries
             .into_iter()
-            .filter(|p| browsable(p))
+            .filter(|p| is_browsable_path(p))
             .map(|path| {
                 let relative_folder: Arc<str> = path
                     .parent()
@@ -168,7 +168,7 @@ impl Listing {
 fn queue_entries(tracks: &[ListedTrack], rows: &[usize]) -> (Vec<usize>, Vec<PathBuf>) {
     rows.iter()
         .copied()
-        .filter(|&i| playable(&tracks[i].path))
+        .filter(|&i| is_playable_path(&tracks[i].path))
         .map(|i| (i, tracks[i].path.clone()))
         .unzip()
 }
@@ -199,6 +199,7 @@ pub struct Library {
     pub tracks: Vec<ListedTrack>,
     pub expanded: HashSet<PathBuf>,
     pub filter: String,
+    pub(crate) filter_query: String,
     pub selected: Option<PathBuf>,
     pub rows: Vec<usize>,
     pub row_count_caption: (usize, String),
@@ -232,6 +233,7 @@ impl Default for Library {
             tracks: Vec::new(),
             expanded: HashSet::new(),
             filter: String::new(),
+            filter_query: String::new(),
             selected: None,
             rows: Vec::new(),
             row_count_caption: (0, "0 tracks".to_owned()),
@@ -263,43 +265,6 @@ pub fn name_cow(path: &Path) -> Cow<'_, str> {
 
 pub fn name(path: &Path) -> String {
     name_cow(path).into_owned()
-}
-
-pub fn format(path: &Path) -> Cow<'static, str> {
-    let Some(ext) = path.extension() else {
-        return Cow::Borrowed("");
-    };
-    if ext.eq_ignore_ascii_case("flac") {
-        Cow::Borrowed("FLAC")
-    } else if ext.eq_ignore_ascii_case("mp3") {
-        Cow::Borrowed("MP3")
-    } else if ext.eq_ignore_ascii_case("wav") {
-        Cow::Borrowed("WAV")
-    } else if ext.eq_ignore_ascii_case("ogg") {
-        Cow::Borrowed("OGG")
-    } else if ext.eq_ignore_ascii_case("m4a") {
-        Cow::Borrowed("M4A")
-    } else if ext.eq_ignore_ascii_case("opus") {
-        Cow::Borrowed("OPUS")
-    } else {
-        Cow::Owned(ext.to_string_lossy().to_ascii_uppercase())
-    }
-}
-
-pub fn playable(path: &Path) -> bool {
-    const EXTENSIONS: [&str; 5] = ["flac", "mp3", "wav", "ogg", "m4a"];
-    path.extension().is_some_and(|ext| {
-        EXTENSIONS
-            .iter()
-            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-    })
-}
-
-pub fn browsable(path: &Path) -> bool {
-    playable(path)
-        || path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -362,7 +327,10 @@ pub(super) fn decode_cover(bytes: &[u8]) -> Option<CachedCover> {
     })
 }
 
-fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+pub(super) fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
     if haystack.is_ascii() {
         return needle_lower.is_ascii()
             && haystack
@@ -370,7 +338,59 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
                 .windows(needle_lower.len())
                 .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
-    haystack.to_lowercase().contains(needle_lower)
+    let mut needle = needle_lower.chars();
+    let Some(first) = needle.next() else {
+        return true;
+    };
+    let mut chars = haystack.chars().flat_map(char::to_lowercase);
+    while let Some(ch) = chars.next() {
+        if ch == first {
+            let mut probe = chars.clone();
+            if needle
+                .clone()
+                .all(|expected| probe.next() == Some(expected))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn prune_cached_tags(
+    tags: &mut HashMap<PathBuf, TrackMetadata>,
+    current: Option<&Path>,
+    listing: &[ListedTrack],
+    limit: usize,
+) {
+    if tags.len() <= limit {
+        return;
+    }
+    let mut excess = tags.len() - limit;
+    let keep: HashSet<&Path> = listing.iter().map(|track| track.path.as_path()).collect();
+    tags.retain(|path, _| {
+        if excess == 0 || current == Some(path.as_path()) || keep.contains(path.as_path()) {
+            true
+        } else {
+            excess -= 1;
+            false
+        }
+    });
+}
+
+fn build_folder_listing(
+    root: Arc<Folder>,
+    folder: &Path,
+    stamps: Arc<HashMap<PathBuf, FileStamp>>,
+    cache_ctx: Option<(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+) -> Listing {
+    if let Some(ctx) = cache_ctx
+        && !stamps.is_empty()
+    {
+        Listing::from_scan(root, Some(folder), stamps, Some(&ctx))
+    } else {
+        Listing::new(root, Some(folder))
+    }
 }
 
 impl Library {
@@ -466,21 +486,58 @@ impl Library {
         })
     }
 
+    pub fn set_filter(&mut self, query: String) {
+        self.filter_query = query.trim().to_lowercase();
+        self.filter = query;
+    }
+
+    pub fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.filter_query.clear();
+    }
+
+    pub fn folder_for_track(&self, path: &Path) -> Option<PathBuf> {
+        let folder = self.root.as_ref()?.find(path.parent()?)?;
+        folder
+            .tracks
+            .iter()
+            .any(|track| track == path)
+            .then(|| folder.path.clone())
+    }
+
     pub fn select_folder(&mut self, path: PathBuf, use_tag_cache: bool) -> Task<Message> {
         let Some(root) = self.root.clone() else {
             return Task::none();
         };
         let stamps = Arc::clone(&self.stamps);
         let cache_ctx = self.cache_ctx(use_tag_cache);
-        self.list(move || {
-            if let Some(ctx) = cache_ctx
-                && !stamps.is_empty()
-            {
-                Ok(Listing::from_scan(root, Some(&path), stamps, Some(&ctx)))
-            } else {
-                Ok(Listing::new(root, Some(&path)))
-            }
-        })
+        self.list(move || Ok(build_folder_listing(root, &path, stamps, cache_ctx)))
+    }
+
+    pub fn select_folder_for_track(
+        &mut self,
+        folder: PathBuf,
+        track: PathBuf,
+        use_tag_cache: bool,
+    ) -> Task<Message> {
+        let Some(root) = self.root.clone() else {
+            return Task::none();
+        };
+        let stamps = Arc::clone(&self.stamps);
+        let cache_ctx = self.cache_ctx(use_tag_cache);
+        self.scanning = true;
+        self.request += 1;
+        let request = self.request;
+        worker(
+            move || {
+                let listing = build_folder_listing(root, &folder, stamps, cache_ctx);
+                Ok(ExternalOpen::Track {
+                    listing: Arc::new(listing),
+                    track,
+                })
+            },
+            move |result| Message::ExternalOpened(request, result),
+        )
     }
 
     pub fn open_playlist(&mut self, path: PathBuf, use_tag_cache: bool) -> Task<Message> {
@@ -606,10 +663,6 @@ impl Player {
                 self.library.covers.clear();
                 self.library.tags.clear();
                 self.library.stamps = listing.stamps.unwrap_or_default();
-            } else if self.library.tags.len() > MAX_CACHED_TAGS {
-                self.library
-                    .tags
-                    .retain(|p, _| Some(p) == self.state.track.as_ref());
             }
             for parent in listing.selected.ancestors() {
                 self.library.expanded.insert(parent.to_owned());
@@ -637,7 +690,7 @@ impl Player {
         self.library.rows = listing.rows;
         self.library.sync_row_count_caption();
         self.library.queued_rows = listing.queued_rows;
-        self.library.filter.clear();
+        self.library.clear_filter();
         self.library.selected = None;
         self.library.list_revision = self.library.list_revision.wrapping_add(1);
         self.queue = QueueManager::with_current(listing.paths, self.state.track.as_deref());
@@ -650,6 +703,12 @@ impl Player {
             self.engine_duration = None;
             self.preview = None;
         }
+        prune_cached_tags(
+            &mut self.library.tags,
+            self.state.track.as_deref(),
+            &self.library.tracks,
+            MAX_CACHED_TAGS,
+        );
         Task::batch([self.load_batch(0), self.load_cover(), crate::reset_scroll()])
     }
 
@@ -723,7 +782,7 @@ impl Player {
     fn order_completed_folders(&mut self, batch: Range<usize>) {
         // Never reorder an explicit playlist.
         if self.library.active_playlist.is_some() {
-            if !self.library.filter.is_empty() {
+            if !self.library.filter_query.is_empty() {
                 self.refresh_tracks(batch, false);
             }
             return;
@@ -754,21 +813,20 @@ impl Player {
             }
             library.ordered = index + 1;
         }
-        if reordered || !library.filter.is_empty() {
+        if reordered || !library.filter_query.is_empty() {
             self.refresh_tracks(start..end, reordered);
         }
     }
 
     fn refresh_tracks(&mut self, range: Range<usize>, reordered: bool) {
         let library = &mut self.library;
-        let query = library.filter.trim().to_lowercase();
         let affected = |rows: &[usize]| {
             rows.partition_point(|&i| i < range.start)..rows.partition_point(|&i| i < range.end)
         };
         let visible = affected(&library.rows);
         let queued = affected(&library.queued_rows);
         let matches: Vec<_> = range
-            .filter(|&i| library.matches(&library.tracks[i], &query))
+            .filter(|&i| library.matches(&library.tracks[i], &library.filter_query))
             .collect();
         if !reordered && library.rows[visible.clone()] == matches {
             return;
@@ -846,7 +904,7 @@ pub(crate) fn open_external_path_with_cache(
                 playlist, cache_ctx,
             ))));
         }
-        if !browsable(&path) {
+        if !is_browsable_path(&path) {
             return Err(UiError::Core(player_core::CoreError::UnsupportedFormat(
                 path,
             )));

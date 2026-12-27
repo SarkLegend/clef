@@ -386,11 +386,10 @@ fn track_context_menu_opens_on_right_click_and_supports_play_next_and_dismiss() 
         player.queue.peek_next(),
         Some(Path::new("music/live/e.mp3"))
     );
-    assert!(
-        output
-            .take()
-            .contains(&AudioCommand::PreloadNext("music/live/e.mp3".into()))
-    );
+    assert!(output.take().contains(&AudioCommand::PreloadNext {
+        path: "music/live/e.mp3".into(),
+        replay_gain: 1.0,
+    }));
     // Unplayable .opus rows are ignored by PlayNext.
     send(&mut player, Message::PlayNext("music/b.opus".into()));
     assert_eq!(

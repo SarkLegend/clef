@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use player_core::AudioFormat;
 use symphonia::core::{
     audio::{Audio, AudioBuffer, GenericAudioBufferRef, conv::FromSample, sample::Sample},
     codecs::audio::{AudioDecoder, AudioDecoderOptions},
@@ -250,28 +251,27 @@ fn open_reader(path: &Path) -> Result<OpenedTrack, AudioError> {
         path: path.to_owned(),
         source,
     })?;
-    let mut hint = Hint::new();
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default();
-    let expected = if ext.eq_ignore_ascii_case("flac") {
-        FORMAT_ID_FLAC
-    } else if ext.eq_ignore_ascii_case("mp3") {
-        FORMAT_ID_MP3
-    } else if ext.eq_ignore_ascii_case("wav") {
-        FORMAT_ID_WAVE
-    } else if ext.eq_ignore_ascii_case("ogg") {
-        FORMAT_ID_OGG
-    } else if ext.eq_ignore_ascii_case("m4a") {
-        FORMAT_ID_ISOMP4
-    } else {
+    let Some(format) = AudioFormat::from_path(path) else {
         return Err(decode_error(
             path,
             Error::Unsupported("expected FLAC, MP3, WAV, OGG, or M4A"),
         ));
     };
-    hint.with_extension(ext);
+    let expected = match format {
+        AudioFormat::Flac => FORMAT_ID_FLAC,
+        AudioFormat::Mp3 => FORMAT_ID_MP3,
+        AudioFormat::Wav => FORMAT_ID_WAVE,
+        AudioFormat::Ogg => FORMAT_ID_OGG,
+        AudioFormat::M4a => FORMAT_ID_ISOMP4,
+        AudioFormat::Opus => {
+            return Err(decode_error(
+                path,
+                Error::Unsupported("expected FLAC, MP3, WAV, OGG, or M4A"),
+            ));
+        }
+    };
+    let mut hint = Hint::new();
+    hint.with_extension(format.extension());
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let reader = symphonia::default::get_probe()
         .probe(

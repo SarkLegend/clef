@@ -11,6 +11,7 @@ use iced::{
 };
 use player_core::{
     EQ_MAX_DB, EQ_MIN_DB, EqPreset, PlaybackState, QueueEntryKind, RepeatMode, ReplayGainMode,
+    format_label,
 };
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
         ADD, DISMISS, DOWN, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, QUEUE, REPEAT, SHUFFLE, UP,
         VOLUME, icon, logo, record,
     },
-    library::{format, name_cow},
+    library::name_cow,
     lists,
 };
 
@@ -356,7 +357,7 @@ fn header(player: &Player) -> Item<'_> {
     if let Some(path) = path {
         let codec = tags
             .and_then(|m| m.codec.as_deref())
-            .map_or_else(|| format(path), Cow::Borrowed);
+            .map_or_else(|| format_label(path), Cow::Borrowed);
         let info: Cow<'_, str> = if let Some(rate) = tags.and_then(|m| m.sample_rate_hz) {
             let mut s = codec.into_owned();
             let _ = write!(s, "  ·  {} kHz", f64::from(rate) / 1000.0);

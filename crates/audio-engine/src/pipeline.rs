@@ -69,6 +69,7 @@ pub(crate) struct Pipeline {
     next_at: Option<u64>,
     volume: f32,
     replay_gain: f32,
+    next_replay_gain: f32,
     exhausted: bool,
     scratch: Box<[[f32; 2]]>,
 }
@@ -105,6 +106,7 @@ impl Pipeline {
                 next_at: None,
                 volume: 1.0,
                 replay_gain: 1.0,
+                next_replay_gain: 1.0,
                 exhausted: false,
                 scratch: vec![[0.0; 2]; PUMP_BATCH].into_boxed_slice(),
             },
@@ -151,11 +153,13 @@ impl Pipeline {
     fn reset(&mut self, current: Option<Track>) {
         self.writer.play(false);
         self.writer.discard();
+        self.writer.clear_next_gain();
         self.current = current;
         self.origin = self.writer.written;
         self.offset = Duration::ZERO;
         self.next = None;
         self.next_at = None;
+        self.next_replay_gain = 1.0;
         self.exhausted = false;
         self.state = if self.current.is_some() {
             PlaybackState::Playing
@@ -176,6 +180,7 @@ impl Pipeline {
         let position = self.current_position();
         self.writer.play(false);
         self.writer.discard();
+        self.writer.clear_next_gain();
         self.origin = self.writer.written;
         self.offset = position;
         self.next_at = None;
@@ -272,6 +277,7 @@ impl Pipeline {
                 }
                 track.seek(position)?;
                 self.writer.discard();
+                self.writer.clear_next_gain();
                 self.origin = self.writer.written;
                 self.offset = position;
                 self.next_at = None;
@@ -283,6 +289,10 @@ impl Pipeline {
                 }
                 self.volume = gain;
                 self.writer.set_gain(self.volume * self.replay_gain);
+                if let Some(boundary) = self.next_at {
+                    self.writer
+                        .set_next_gain(boundary, self.volume * self.next_replay_gain);
+                }
             }
             AudioCommand::SetReplayGain(gain) => {
                 if !gain.is_finite() || !(0.0..=10.0).contains(&gain) {
@@ -291,19 +301,40 @@ impl Pipeline {
                 self.replay_gain = gain;
                 self.writer.set_gain(self.volume * self.replay_gain);
             }
-            AudioCommand::PreloadNext(path) if self.current.is_some() && self.next_at.is_none() => {
+            AudioCommand::PreloadNext { path, replay_gain } => {
+                if !replay_gain.is_finite() || !(0.0..=10.0).contains(&replay_gain) {
+                    return Err(AudioError::InvalidReplayGain(replay_gain));
+                }
+                if self.current.is_none() {
+                    return Ok(());
+                }
+                if self.next.as_ref().is_some_and(|next| next.path == path) {
+                    self.next_replay_gain = replay_gain;
+                    if let Some(boundary) = self.next_at {
+                        self.writer
+                            .set_next_gain(boundary, self.volume * self.next_replay_gain);
+                    }
+                    return Ok(());
+                }
+                if self.next_at.is_some() {
+                    return Ok(());
+                }
                 self.next = None;
+                self.next_replay_gain = 1.0;
                 let mut next = Track::open(path, self.rate)?;
                 next.prime()?;
                 self.next = Some(next);
+                self.next_replay_gain = replay_gain;
                 self.exhausted = false;
                 return Ok(());
             }
             AudioCommand::CancelPreload => {
                 self.next = None;
+                self.next_replay_gain = 1.0;
                 if self.next_at.take().is_some() {
                     let position = self.current_position();
                     self.writer.discard();
+                    self.writer.clear_next_gain();
                     self.origin = self.writer.written;
                     self.offset = position;
                     self.exhausted = false;
@@ -336,6 +367,9 @@ impl Pipeline {
             self.origin = boundary;
             self.offset = Duration::ZERO;
             self.next_at = None;
+            self.replay_gain = self.next_replay_gain;
+            self.next_replay_gain = 1.0;
+            self.writer.commit_next_gain(self.volume * self.replay_gain);
             self.publish(Some(AudioEvent::TrackChanged(path)));
         }
         if self.exhausted && consumed >= self.writer.written {
@@ -361,7 +395,11 @@ impl Pipeline {
             let Some(track) = track else { return false };
             match track.fill_frames(&mut self.scratch[..remaining]) {
                 Ok(0) if self.next_at.is_none() && self.next.is_some() => {
-                    self.next_at = Some(self.writer.written);
+                    let boundary = self.writer.written;
+                    self.next_at = Some(boundary);
+                    // Publish the transition gain before pushing any successor PCM.
+                    self.writer
+                        .set_next_gain(boundary, self.volume * self.next_replay_gain);
                 }
                 Ok(0) => {
                     self.exhausted = true;

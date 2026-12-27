@@ -172,7 +172,10 @@ fn tray_actions_control_visibility_playback_and_quit() {
         output.take(),
         [
             AudioCommand::Play("music/a.FLAC".into()),
-            AudioCommand::PreloadNext("music/c.mp3".into())
+            AudioCommand::PreloadNext {
+                path: "music/c.mp3".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
     send(&mut player, Message::Tray(tray::Action::Next));
@@ -507,4 +510,114 @@ fn media_cover_diff_and_temp_file_lifecycle() {
         assert_eq!(std::fs::read(&path).unwrap(), &*png_b);
     }
     assert!(!path.exists());
+}
+
+#[test]
+fn external_drop_preserves_active_root_for_visible_filtered_and_subfolder_tracks() {
+    use super::worker_result;
+
+    let write_wav = |path: &Path| {
+        let mut bytes = Vec::with_capacity(46);
+        bytes.extend_from_slice(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend_from_slice(&8000_u32.to_le_bytes());
+        bytes.extend_from_slice(&16000_u32.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data\x02\0\0\0\0\0");
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let album_a = root.join("Album A");
+    let album_b = root.join("Album B");
+    let outside = dir.path().join("outside");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&album_a).unwrap();
+    std::fs::create_dir_all(&album_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let a = album_a.join("a.wav");
+    let b = album_a.join("b.wav");
+    let c = album_b.join("c.wav");
+    let d = outside.join("d.wav");
+    for path in [&a, &b, &c, &d] {
+        write_wav(path);
+    }
+
+    let (mut player, output) = player();
+    player.library.tag_cache_dir = Some(cache_dir);
+    let listed_msg = worker_result(player.update(Message::Picked(Some(root.clone()))));
+    send(&mut player, listed_msg);
+    for path in [&a, &b, &c] {
+        player
+            .library
+            .tags
+            .insert(path.clone(), tags(&path.to_string_lossy()));
+    }
+    let original_root = Arc::clone(player.library.root.as_ref().unwrap());
+    let _ = output.take();
+
+    // (a) Visible track drop uses the fast play_from path.
+    send(&mut player, Message::ExternalDrop(a.clone()));
+    assert!(Arc::ptr_eq(
+        player.library.root.as_ref().unwrap(),
+        &original_root
+    ));
+    assert_eq!(player.library.filter, "");
+    assert_eq!(player.library.tags.len(), 3);
+    assert!(output.take().contains(&AudioCommand::Play(a)));
+
+    // (b) Filtered-out track in current listing clears the filter and keeps the root.
+    send(&mut player, Message::Filter("Album B".into()));
+    assert!(player.queue.index_of(&b).is_none());
+    let _ = output.take();
+    send(&mut player, Message::ExternalDrop(b.clone()));
+    assert!(Arc::ptr_eq(
+        player.library.root.as_ref().unwrap(),
+        &original_root
+    ));
+    assert_eq!(
+        player.state.selected_folder.as_deref(),
+        Some(root.as_path())
+    );
+    assert_eq!(player.library.filter, "");
+    assert_eq!(player.library.tags.len(), 3);
+    assert_eq!(player.library.selected.as_deref(), Some(b.as_path()));
+    assert!(output.take().contains(&AudioCommand::Play(b)));
+
+    // (c) Track in another subfolder selects that folder while preserving root and tags.
+    let sub_msg = worker_result(player.update(Message::Folder(album_a)));
+    send(&mut player, sub_msg);
+    send(&mut player, Message::Filter("nope".into()));
+    let _ = output.take();
+    let drop_task = player.update(Message::ExternalDrop(c.clone()));
+    assert_eq!(drop_task.units(), 1);
+    let opened = worker_result(drop_task);
+    send(&mut player, opened);
+    assert!(Arc::ptr_eq(
+        player.library.root.as_ref().unwrap(),
+        &original_root
+    ));
+    assert_eq!(
+        player.state.selected_folder.as_deref(),
+        Some(album_b.as_path())
+    );
+    assert_eq!(player.library.filter, "");
+    assert_eq!(player.library.tags.len(), 3);
+    assert_eq!(player.load_batch(0).units(), 0);
+    assert_eq!(player.library.selected.as_deref(), Some(c.as_path()));
+    assert!(output.take().contains(&AudioCommand::Play(c)));
+
+    // Outside track still replaces the library root via open_external.
+    let _ = output.take();
+    let outside_msg = worker_result(player.update(Message::ExternalDrop(d.clone())));
+    send(&mut player, outside_msg);
+    assert!(!Arc::ptr_eq(
+        player.library.root.as_ref().unwrap(),
+        &original_root
+    ));
+    assert_eq!(player.state.root_folder.as_deref(), Some(outside.as_path()));
+    assert!(output.take().contains(&AudioCommand::Play(d)));
 }

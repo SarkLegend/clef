@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Windows Release (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Activate toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Clef.exe (tiny-skia, static CRT)
+        run: cargo rustc --locked --release -p player-ui --bin clef -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup -C target-feature=+crt-static
+
+      - name: Stage Clef.exe
+        run: Copy-Item -Force target\release\clef.exe Clef.exe
+
+      - name: Build Clef-wgpu.exe (wgpu + tiny-skia fallback, static CRT)
+        run: cargo rustc --locked --release -p player-ui --bin clef --features wgpu -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup -C target-feature=+crt-static
+
+      - name: Stage Clef-wgpu.exe
+        run: Copy-Item -Force target\release\clef.exe Clef-wgpu.exe
+
+      - name: Generate SHA-256 checksums
+        run: |
+          $hashes = @('Clef.exe', 'Clef-wgpu.exe') | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_).Hash.ToLowerInvariant()
+            "$hash  $_"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($hashes -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Clef ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            Clef.exe
+            Clef-wgpu.exe
+            SHA256SUMS.txt

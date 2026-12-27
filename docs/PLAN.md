@@ -341,6 +341,22 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 - [x] M16.3 Let listeners jump to the current track from the artwork or Ctrl/Cmd+J without changing the filter, queue, or playback.
 - [x] M16.4 Verify the v0.3.1 workspace, build the standalone Windows executable, and publish the tagged release on GitHub.
 
+## M17 — Gapless ReplayGain boundary sync and centralized audio formats
+
+- [x] M17.1 Carry the preloaded track's ReplayGain multiplier in `AudioCommand::PreloadNext { path, replay_gain }`, switch combined `volume * replay_gain` atomically at the exact gapless boundary frame in `Output::render` with zero callback allocations or boundary fade, update buffered gain on same-path preload refreshes and `SetVolume`, and keep `Player::preload()` synced on `ReplayGainMode` changes and late tag/cover updates.
+- [x] M17.2 Centralize supported and playable audio extensions (`AudioFormat`, `PLAYABLE_EXTENSIONS`, `BROWSABLE_EXTENSIONS`, `is_browsable_path`, `is_playable_path`, `is_opus_path`, `format_label`) in `crates/player-core/src/formats.rs` and reuse them across `player-core`, `audio-engine`, and `player-ui` with `.opus` remaining browsable-only.
+
+## M18 — Quick-filter, intra-root drop, and bounded tag cache eviction
+
+- [x] M18.1 Guard `contains_ignore_case` against empty needles, replace per-field non-ASCII `to_lowercase()` allocations with streaming Unicode lowercase matching (keeping the zero-allocation ASCII fast path), and cache `filter_query` on `Library` via `set_filter` / `clear_filter` so metadata batches do not re-trim or re-lowercase the active filter.
+- [x] M18.2 Preserve the active library root in `Message::ExternalDrop` for playable tracks that are already in the current listing (clearing the filter and revealing the track) or under another subfolder of `Library::root` (via `folder_for_track` / `select_folder_for_track` reusing cached tags and scan stamps), keeping existing behavior for outside paths, playlists, and folders.
+- [x] M18.3 Replace cliff eviction of `Library::tags` in `Player::install` with `prune_cached_tags` across both `same_root` folder switches and playlist loads, retaining the active track and entries belonging to the newly installed listing while pruning only excess over `MAX_CACHED_TAGS`.
+
+## M19 — CI/release workflows and `symphonia/opt-simd` audit
+
+- [x] M19.1 Add `.github/workflows/ci.yml` (`push` to `main` / `pull_request`, cross-platform matrix `windows-latest`, `ubuntu-latest`, `macos-latest` with `fail-fast: false`, `pkg-config`/`libasound2-dev`/`libdbus-1-dev` on Linux, `rustup show` from `rust-toolchain.toml`, `Swatinem/rust-cache@v2`, workspace `check`/`clippy -D warnings`/`test`, plus Windows `fmt` and `player-ui --features wgpu` `check`/`clippy`) and `.github/workflows/release.yml` (`v*` tags building static-CRT `Clef.exe` and `Clef-wgpu.exe` plus LF `SHA256SUMS.txt` via `softprops/action-gh-release@v3`), keeping dependencies unchanged and documenting both briefly in `README.md`.
+- [x] M19.2 Audit `symphonia/opt-simd` (`rustfft v6.4.1`, `692,474 B` / `10.06%` `.text`): confirm no real (non-silent) OGG Vorbis or full-length M4A AAC-LC fixtures or local encoders exist (`C:\MUsic` has 591 `.flac` files; only 5 tiny 9–54 KB Steam UI chime `.m4a` files exist), confirm `symphonia-core 0.6.1` falls back to scalar `dsp::fft::no_simd` without `opt-simd*`, confirm all 4 release `allocation_counter` tests report `0` callback allocations, and leave `opt-simd` unchanged until real local fixtures are available.
+
 ## Handoff Log
 
 - **2026-12-22 — M1.1–M1.2.** The workspace uses owned paths and absolute `Duration` positions. The audio crate defines messages and errors only.
@@ -426,3 +442,20 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 
 - **2026-12-27 — M16.4.** The `v0.3.1` release includes the playlist search and navigation changes. All four workspace checks passed with 167 tests and one ignored benchmark.
   The standalone Windows x64 `Clef.exe` measures 8,325,632 bytes. Its SHA-256 is `20D389BA6AD6C28BCB5C8A2C3F5E1AF6802B6532A56F208298E429A6FF4F1584`.
+
+- **2026-12-27 — M17.1–M17.2.** `AudioCommand::PreloadNext` now carries `{ path, replay_gain }` so `Clock` schedules the successor's combined `volume * replay_gain` at `next_gain_at` and switches atomically inside `Output::render` with zero callback allocations and no boundary fade. `Player::preload()` refreshes same-path preload gain on `CycleReplayGain`, `Tags`, and `Cover`, and `TrackChanged` tracks the preloaded gain without redundant `SetReplayGain` sends.
+  Audio extension checks moved into `crates/player-core/src/formats.rs` (`AudioFormat`, `PLAYABLE_EXTENSIONS`, `BROWSABLE_EXTENSIONS`, `is_browsable_path`, `is_playable_path`, `is_opus_path`, `format_label`) and are reused across `scanner.rs`, `decode.rs`, and `player-ui` with `.opus` kept browsable-only.
+  All four verification commands passed with zero warnings and 173 tests (51 audio, 57 core, 65 UI + 1 ignored benchmark). `Cargo.toml`/`Cargo.lock` unchanged; `Clef.exe` was not rebuilt and physical audio output was not tested.
+
+- **2026-12-27 — M18.1–M18.3.** `contains_ignore_case` now returns `true` for empty needles, keeps the zero-allocation ASCII fast path, and uses streaming `chars().flat_map(char::to_lowercase)` matching on non-ASCII haystacks; `Library::filter_query` caches `filter.trim().to_lowercase()` via `set_filter`/`clear_filter` across `main.rs` and `library.rs` (`view.rs` still reads `library.filter` so whitespace filters keep the clear button).
+  `Message::ExternalDrop` keeps the fast `play_from` path for queued tracks, reveals filtered-out playable tracks in place by clearing the filter, and switches to another subfolder of `Library::root` via `folder_for_track`/`select_folder_for_track` without replacing the root or dropping cached tags/stamps; outside files, playlists, and folders still use `open_external`.
+  `Player::install` now runs `prune_cached_tags` on both `same_root` folder switches and playlist loads, keeping `state.track` and new-listing entries while trimming only excess over `MAX_CACHED_TAGS` (50,000). All four checks passed with zero warnings and 177 tests (51 audio, 57 core, 69 UI + 1 ignored benchmark); `Clef.exe` was not rebuilt and live drag-and-drop/audio output were not tested.
+
+- **2026-12-27 — M19.1–M19.2.** Added `.github/workflows/ci.yml` (push/PR to `main`, `windows-latest`, `rustup show` reading `rust-toolchain.toml`, locked workspace `fmt`/`check`/`clippy -D warnings`/`test` plus `player-ui --features wgpu` `check`/`clippy`) and `.github/workflows/release.yml` (`v*` tags building static-CRT `Clef.exe` and `Clef-wgpu.exe`, `SHA256SUMS.txt`, and publishing via `gh release`). Documented both in `README.md`; `Cargo.toml` and `Cargo.lock` are unchanged.
+  Left `symphonia/opt-simd` (`rustfft v6.4.1`, `692,474 B` / `10.06%` `.text`) unchanged: no real OGG Vorbis or full-length M4A AAC-LC fixtures or local encoders exist (`C:\MUsic` has 591 `.flac` files; only 5 small 9–54 KB Steam UI chime `.m4a` files were found). Confirmed `symphonia-core 0.6.1` uses scalar `dsp::fft::no_simd` without `opt-simd*`, and all 4 release `allocation_counter` tests passed with `0` allocations.
+  All four `AGENTS.md` checks plus `player-ui --features wgpu` `check`/`clippy` passed with zero warnings and 177 tests (51 audio, 57 core, 69 UI + 1 ignored benchmark). Workflows have not run live on GitHub Actions yet.
+
+- **2026-12-27 — M19.1 follow-up (CI/Release workflows).** Expanded `.github/workflows/ci.yml` to a cross-platform matrix (`windows-latest`, `ubuntu-latest` with `pkg-config`/`libasound2-dev`/`libdbus-1-dev`, `macos-latest`, `fail-fast: false`), removed the `pull_request` branch filter, upgraded checkout to `actions/checkout@v6`, and switched `.github/workflows/release.yml` to `softprops/action-gh-release@v3` with LF-delimited `SHA256SUMS.txt` and `fail_on_unmatched_files: true`.
+  No app code, `Cargo.toml`, or `Cargo.lock` changed. Release packaging remains Windows static-CRT (`Clef.exe` + `Clef-wgpu.exe`) to match `README.md`; Linux/macOS CI jobs and live GitHub Actions execution remain unverified locally.
+
+- **2026-12-27 — v0.3.2 release prep.** Bumped `[workspace.package] version` to `0.3.2` in `Cargo.toml` (updating `Cargo.lock`) and synced the test summary count (`177` passed, `1` ignored) in `README.md` for committing M17–M19 and tagging `v0.3.2`.

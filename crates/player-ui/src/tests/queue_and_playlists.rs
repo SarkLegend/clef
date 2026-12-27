@@ -78,7 +78,10 @@ fn queue_drawer_actions_stay_in_sync_with_preload_and_cancel_preload() {
         output.take(),
         [
             AudioCommand::Play("music/a.FLAC".into()),
-            AudioCommand::PreloadNext("music/c.mp3".into()),
+            AudioCommand::PreloadNext {
+                path: "music/c.mp3".into(),
+                replay_gain: 1.0,
+            },
         ]
     );
 
@@ -86,7 +89,10 @@ fn queue_drawer_actions_stay_in_sync_with_preload_and_cancel_preload() {
     send(&mut player, Message::PlayNext("music/d.mp3".into()));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/d.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/d.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
 
     // Move queued `c.mp3` (upcoming index 1) ahead of Play Next `d.mp3` (index 0).
@@ -94,7 +100,10 @@ fn queue_drawer_actions_stay_in_sync_with_preload_and_cancel_preload() {
     assert_eq!(player.queue.peek_next(), Some(Path::new("music/c.mp3")));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/c.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/c.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
 
     // Remove the front upcoming item (`c.mp3`) -> preload shifts to `d.mp3`.
@@ -102,7 +111,10 @@ fn queue_drawer_actions_stay_in_sync_with_preload_and_cancel_preload() {
     assert_eq!(player.queue.peek_next(), Some(Path::new("music/d.mp3")));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/d.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/d.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
 
     // Jump straight to `live/e.mp3` (upcoming index 2, the last item).
@@ -240,7 +252,13 @@ fn playlist_filter_picks_up_late_tags_in_playlist_order_without_restarting() {
     );
     assert_eq!(player.queue.current(), Some(first.as_path()));
     assert_eq!(player.queue.peek_next(), Some(second.as_path()));
-    assert_eq!(output.take(), [AudioCommand::PreloadNext(second)]);
+    assert_eq!(
+        output.take(),
+        [AudioCommand::PreloadNext {
+            path: second,
+            replay_gain: 1.0,
+        }]
+    );
 }
 
 #[test]

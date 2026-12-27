@@ -116,7 +116,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All 167 tests pass with 1 ignored HiDPI benchmark (`49` `audio-engine`, `54` `player-core`, `64` `player-ui`).
+All 177 tests pass with 1 ignored HiDPI benchmark (`51` `audio-engine`, `57` `player-core`, `69` `player-ui`).
+
+### CI & Releases
+
+- **`.github/workflows/ci.yml`** runs on pushes to `main` and pull requests across `windows-latest`, `ubuntu-latest` (installing `pkg-config`, `libasound2-dev`, and `libdbus-1-dev`), and `macos-latest`, activating the toolchain from `rust-toolchain.toml` with Cargo caching. It runs locked workspace `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, plus `cargo fmt --all -- --check` and `player-ui --features wgpu` `check`/`clippy` on Windows.
+- **`.github/workflows/release.yml`** runs on `v*` tags (`windows-latest`), builds both static-CRT `Clef.exe` (default `tiny-skia`) and `Clef-wgpu.exe` (`--features wgpu` with `tiny-skia` fallback), writes LF-delimited `SHA256SUMS.txt`, and publishes them via `softprops/action-gh-release`.
 
 ---
 

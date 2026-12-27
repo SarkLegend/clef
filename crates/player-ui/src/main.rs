@@ -774,6 +774,33 @@ impl Player {
                 if self.queue.index_of(&path).is_some() {
                     return self.play_from(path);
                 }
+                if player_core::is_playable_path(&path) {
+                    if self.library.tracks.iter().any(|track| track.path == path) {
+                        self.library.clear_filter();
+                        self.refilter();
+                        self.library.selected = Some(path.clone());
+                        if self.engine.is_some() {
+                            let play = self.play_from(path.clone());
+                            let reveal = if self.state.track.as_deref() == Some(path.as_path()) {
+                                self.navigate_list(TrackNav::Current)
+                            } else {
+                                reset_scroll()
+                            };
+                            return Task::batch([play, reveal]);
+                        }
+                        if self.opening_audio {
+                            self.pending_play = Some(path);
+                        }
+                        return reset_scroll();
+                    }
+                    if let Some(folder) = self.library.folder_for_track(&path) {
+                        return self.library.select_folder_for_track(
+                            folder,
+                            path,
+                            self.state.tag_cache,
+                        );
+                    }
+                }
                 return self.library.open_external(path, self.state.tag_cache);
             }
             Message::ExternalOpened(request, result) => {
@@ -809,6 +836,7 @@ impl Player {
             Message::Tags(generation, batch, result) => {
                 let task = self.accept_tags(generation, batch, result);
                 self.sync_replay_gain();
+                self.preload();
                 return task;
             }
             Message::Cover(path, result) => {
@@ -822,7 +850,8 @@ impl Player {
                         self.library.list_revision = self.library.list_revision.wrapping_add(1);
                         self.library.covers.put(path, cover);
                         self.sync_replay_gain();
-                        if !self.library.filter.is_empty() {
+                        self.preload();
+                        if !self.library.filter_query.is_empty() {
                             self.refilter();
                         }
                     }
@@ -831,7 +860,7 @@ impl Player {
             }
             Message::Filter(query) => {
                 self.context_menu = None;
-                self.library.filter = query;
+                self.library.set_filter(query);
                 self.library.selected = None;
                 self.refilter();
                 return reset_scroll();
@@ -839,7 +868,7 @@ impl Player {
             Message::Select(path) => self.library.selected = Some(path),
             Message::PlayNext(path) => {
                 self.context_menu = None;
-                if library::playable(&path) {
+                if player_core::is_playable_path(&path) {
                     self.queue.enqueue_next(path);
                     self.preload();
                 }
@@ -886,7 +915,10 @@ impl Player {
                 let selected = self
                     .visible_tracks()
                     .find(|path| Some(*path) == self.library.selected.as_ref())
-                    .or_else(|| self.visible_tracks().find(|p| library::playable(p)))
+                    .or_else(|| {
+                        self.visible_tracks()
+                            .find(|p| player_core::is_playable_path(p))
+                    })
                     .cloned();
                 if let Some(path) = selected {
                     return self.play_from(path);
@@ -915,6 +947,7 @@ impl Player {
             Message::CycleReplayGain => {
                 self.state.replay_gain = self.state.replay_gain.next();
                 self.sync_replay_gain();
+                self.preload();
             }
             Message::Preview(seconds) => {
                 self.preview = Duration::try_from_secs_f32(seconds).ok();

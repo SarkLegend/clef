@@ -16,11 +16,11 @@ use iced::{
     widget::text::{Alignment as TextAlignment, LineHeight, Shaping, Wrapping},
 };
 use lru::LruCache;
-use player_core::ListedTrack;
+use player_core::{ListedTrack, format_label, is_playable_path};
 
 use crate::{
     Message, Player, icons,
-    library::{format, name_cow, playable},
+    library::name_cow,
     view::{DIM, MINT, MUTED, RAISED, STRONG, TEXT, TINT, write_time},
 };
 
@@ -397,7 +397,7 @@ where
             .downcast_mut::<TrackListState<Renderer::Paragraph>>();
         let mut items = Vec::with_capacity(4);
         items.push(("Play", Message::PlayFrom(menu.path.clone())));
-        if playable(&menu.path) {
+        if is_playable_path(&menu.path) {
             items.push(("Play Next", Message::PlayNext(menu.path.clone())));
         }
         items.push((REVEAL_LABEL, Message::RevealTrack(menu.path.clone())));
@@ -533,7 +533,7 @@ where
 
             let title_color = if current {
                 MINT
-            } else if playable(path) {
+            } else if is_playable_path(path) {
                 TEXT
             } else {
                 MUTED
@@ -791,7 +791,7 @@ fn build_track_row<P: text::Paragraph<Font = iced::Font>>(
         .and_then(|tag| tag.title.as_deref())
         .map_or_else(|| name_cow(path), Cow::Borrowed);
     let artist = info.and_then(|tag| tag.artist.as_deref()).unwrap_or("—");
-    let fmt_label = format(path);
+    let fmt_label = format_label(path);
 
     label.clear();
     let _ = write!(label, "{}", display_index + 1);

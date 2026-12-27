@@ -13,16 +13,29 @@ use crate::{
     eq::{EqParams, Equalizer, fade_frames},
 };
 
-#[derive(Default)]
 pub(crate) struct Clock {
     playing: AtomicBool,
     gain: AtomicU32,
+    next_gain: AtomicU32,
+    next_gain_at: AtomicU64,
     read: AtomicU64,
     discard_before: AtomicU64,
     failed: AtomicBool,
 }
 
 impl Clock {
+    fn new(gain: f32) -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            gain: AtomicU32::new(gain.to_bits()),
+            next_gain: AtomicU32::new(gain.to_bits()),
+            next_gain_at: AtomicU64::new(u64::MAX),
+            read: AtomicU64::new(0),
+            discard_before: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+
     pub fn report_error(&self, kind: cpal::ErrorKind) {
         if !matches!(
             kind,
@@ -42,8 +55,25 @@ impl Clock {
         self.read.load(Ordering::Acquire)
     }
 
+    pub fn gains(&self) -> (f32, f32, u64) {
+        let next_at = self.next_gain_at.load(Ordering::Acquire);
+        let gain = f32::from_bits(self.gain.load(Ordering::Acquire));
+        let next_gain = if next_at != u64::MAX {
+            f32::from_bits(self.next_gain.load(Ordering::Acquire))
+        } else {
+            gain
+        };
+        (gain, next_gain, next_at)
+    }
+
+    #[cfg(test)]
     pub fn gain(&self) -> f32 {
-        f32::from_bits(self.gain.load(Ordering::Relaxed))
+        let (gain, next_gain, next_at) = self.gains();
+        if next_at != u64::MAX && self.consumed() >= next_at {
+            next_gain
+        } else {
+            gain
+        }
     }
 }
 
@@ -83,10 +113,7 @@ impl Writer {
         eq: Arc<EqParams>,
     ) -> (Self, Output) {
         let (producer, consumer) = HeapRb::new(capacity).split();
-        let clock = Arc::new(Clock {
-            gain: AtomicU32::new(volume.to_bits()),
-            ..Clock::default()
-        });
+        let clock = Arc::new(Clock::new(volume));
         let output = Output {
             consumer,
             clock: clock.clone(),
@@ -138,7 +165,25 @@ impl Writer {
     }
 
     pub fn set_gain(&self, gain: f32) {
-        self.clock.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.clock.gain.store(gain.to_bits(), Ordering::Release);
+    }
+
+    pub fn set_next_gain(&self, at: u64, gain: f32) {
+        self.clock
+            .next_gain
+            .store(gain.to_bits(), Ordering::Release);
+        self.clock.next_gain_at.store(at, Ordering::Release);
+    }
+
+    pub fn clear_next_gain(&self) {
+        self.clock.next_gain_at.store(u64::MAX, Ordering::Release);
+    }
+
+    pub fn commit_next_gain(&self, gain: f32) {
+        // Store the active gain before clearing next_gain_at so an Acquire reader
+        // always observes the committed value once next_gain_at is u64::MAX.
+        self.clock.gain.store(gain.to_bits(), Ordering::Release);
+        self.clock.next_gain_at.store(u64::MAX, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -254,7 +299,7 @@ impl Output {
                 self.fade_in_len = self.fade_frames;
             }
             self.was_playing = true;
-            let gain = self.clock.gain();
+            let (base_gain, next_gain, next_gain_at) = self.clock.gains();
             let to_render = slots.min(available.saturating_sub(skipped));
             let (slice_a, slice_b) = self.consumer.as_slices();
             let mut src_iter = slice_a.iter().chain(slice_b.iter()).take(to_render);
@@ -271,8 +316,13 @@ impl Output {
                     let Some(&frame) = src_iter.next() else {
                         break;
                     };
+                    let frame_gain = if self.read.saturating_add(rendered as u64) >= next_gain_at {
+                        next_gain
+                    } else {
+                        base_gain
+                    };
                     let [el, er] = self.equalizer.process_frame(frame);
-                    let target = [el * gain, er * gain];
+                    let target = [el * frame_gain, er * frame_gain];
                     #[allow(
                         clippy::cast_precision_loss,
                         reason = "fade_frames is bounded to ~5 ms of audio samples"
@@ -296,54 +346,66 @@ impl Output {
                 if bypass_eq {
                     self.equalizer.mark_processed();
                 }
-                let start = rendered * channels;
-                let end = (rendered + steady_count) * channels;
-                let steady_data = &mut data[start..end];
-                if channels == 2 {
-                    if bypass_eq {
-                        for pair in steady_data.as_chunks_mut::<2>().0 {
+                let steady_start = self.read.saturating_add(rendered as u64);
+                let before_boundary = usize::try_from(next_gain_at.saturating_sub(steady_start))
+                    .unwrap_or(usize::MAX)
+                    .min(steady_count);
+                for (chunk_len, gain) in [
+                    (before_boundary, base_gain),
+                    (steady_count - before_boundary, next_gain),
+                ] {
+                    if chunk_len == 0 {
+                        continue;
+                    }
+                    let start = rendered * channels;
+                    let end = (rendered + chunk_len) * channels;
+                    let steady_data = &mut data[start..end];
+                    if channels == 2 {
+                        if bypass_eq {
+                            for pair in steady_data.as_chunks_mut::<2>().0 {
+                                let Some(&frame) = src_iter.next() else {
+                                    break;
+                                };
+                                let out = [frame[0] * gain, frame[1] * gain];
+                                last_out = out;
+                                pair[0] = convert(out[0]);
+                                pair[1] = convert(out[1]);
+                                rendered += 1;
+                            }
+                        } else {
+                            for pair in steady_data.as_chunks_mut::<2>().0 {
+                                let Some(&frame) = src_iter.next() else {
+                                    break;
+                                };
+                                let [el, er] = self.equalizer.process_frame(frame);
+                                let out = [el * gain, er * gain];
+                                last_out = out;
+                                pair[0] = convert(out[0]);
+                                pair[1] = convert(out[1]);
+                                rendered += 1;
+                            }
+                        }
+                    } else if bypass_eq {
+                        for dest in steady_data.chunks_exact_mut(channels) {
                             let Some(&frame) = src_iter.next() else {
                                 break;
                             };
                             let out = [frame[0] * gain, frame[1] * gain];
                             last_out = out;
-                            pair[0] = convert(out[0]);
-                            pair[1] = convert(out[1]);
+                            write_frame(dest, out);
                             rendered += 1;
                         }
                     } else {
-                        for pair in steady_data.as_chunks_mut::<2>().0 {
+                        for dest in steady_data.chunks_exact_mut(channels) {
                             let Some(&frame) = src_iter.next() else {
                                 break;
                             };
                             let [el, er] = self.equalizer.process_frame(frame);
                             let out = [el * gain, er * gain];
                             last_out = out;
-                            pair[0] = convert(out[0]);
-                            pair[1] = convert(out[1]);
+                            write_frame(dest, out);
                             rendered += 1;
                         }
-                    }
-                } else if bypass_eq {
-                    for dest in steady_data.chunks_exact_mut(channels) {
-                        let Some(&frame) = src_iter.next() else {
-                            break;
-                        };
-                        let out = [frame[0] * gain, frame[1] * gain];
-                        last_out = out;
-                        write_frame(dest, out);
-                        rendered += 1;
-                    }
-                } else {
-                    for dest in steady_data.chunks_exact_mut(channels) {
-                        let Some(&frame) = src_iter.next() else {
-                            break;
-                        };
-                        let [el, er] = self.equalizer.process_frame(frame);
-                        let out = [el * gain, er * gain];
-                        last_out = out;
-                        write_frame(dest, out);
-                        rendered += 1;
                     }
                 }
             }

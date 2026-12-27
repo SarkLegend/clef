@@ -97,7 +97,10 @@ fn filtering_and_folder_changes_replace_the_successor_without_interrupting_playb
     send(&mut player, Message::Filter(String::new()));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/d.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/d.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
     let result = worker_result(player.update(Message::Folder("music/live".into())));
     send(&mut player, result);
@@ -115,7 +118,10 @@ fn filtering_and_folder_changes_replace_the_successor_without_interrupting_playb
     assert_eq!(player.queue.current(), None);
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/live/e.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/live/e.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
     send(&mut player, Message::Next);
     assert_eq!(
@@ -163,7 +169,10 @@ fn root_and_sidebar_workers_list_the_latest_subtree_and_filter_relative_paths() 
         output.take(),
         [
             AudioCommand::Play(files[1].clone()),
-            AudioCommand::PreloadNext(files[2].clone())
+            AudioCommand::PreloadNext {
+                path: files[2].clone(),
+                replay_gain: 1.0,
+            }
         ]
     );
 
@@ -187,7 +196,13 @@ fn root_and_sidebar_workers_list_the_latest_subtree_and_filter_relative_paths() 
     let result = worker_result(player.update(Message::Folder(root.into())));
     send(&mut player, result);
     assert!(player.visible_tracks().eq(files.iter()));
-    assert_eq!(output.take(), [AudioCommand::PreloadNext(files[2].clone())]);
+    assert_eq!(
+        output.take(),
+        [AudioCommand::PreloadNext {
+            path: files[2].clone(),
+            replay_gain: 1.0,
+        }]
+    );
 }
 
 #[test]
@@ -224,7 +239,10 @@ fn metadata_orders_complete_albums_and_updates_the_filtered_preload() {
         output.take(),
         [
             AudioCommand::Play("music/c.mp3".into()),
-            AudioCommand::PreloadNext("music/d.mp3".into())
+            AudioCommand::PreloadNext {
+                path: "music/d.mp3".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
     send(
@@ -256,7 +274,10 @@ fn metadata_orders_complete_albums_and_updates_the_filtered_preload() {
     assert_eq!(player.queue.peek_next(), Some(expected[2].as_path()));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext(expected[2].clone())]
+        [AudioCommand::PreloadNext {
+            path: expected[2].clone(),
+            replay_gain: 1.0,
+        }]
     );
 }
 
@@ -430,7 +451,10 @@ fn expanded_formats_are_playable_and_opus_remains_browsable() {
         output.take(),
         [
             AudioCommand::Play("mixed/3.wav".into()),
-            AudioCommand::PreloadNext("mixed/4.OGG".into())
+            AudioCommand::PreloadNext {
+                path: "mixed/4.OGG".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
     send(&mut player, Message::PlayFrom("mixed/5.m4a".into()));
@@ -459,11 +483,11 @@ fn format_returns_static_borrowed_labels_for_known_extensions() {
         ("a/song.opus", "OPUS"),
         ("a/song", ""),
     ] {
-        let result = library::format(Path::new(path));
+        let result = player_core::format_label(Path::new(path));
         assert!(matches!(result, Cow::Borrowed(_)), "path={path}");
         assert_eq!(result.as_ref(), expected);
     }
-    let unknown = library::format(Path::new("a/song.aiff"));
+    let unknown = player_core::format_label(Path::new("a/song.aiff"));
     assert!(matches!(unknown, Cow::Owned(_)));
     assert_eq!(unknown.as_ref(), "AIFF");
 }
@@ -496,4 +520,184 @@ fn parallel_metadata_batch_reads_files_and_stops_on_stale_generation() {
     active.store(8, Ordering::Release);
     let cancelled = library::read_metadata_batch(&paths, 7, &active);
     assert!(cancelled.is_empty());
+}
+
+#[test]
+fn contains_ignore_case_handles_empty_needles_unicode_and_multibyte_boundaries() {
+    assert!(library::contains_ignore_case("", ""));
+    assert!(library::contains_ignore_case("abc", ""));
+    assert!(library::contains_ignore_case("Кино", ""));
+    assert!(!library::contains_ignore_case("", "a"));
+    assert!(!library::contains_ignore_case("", "é"));
+
+    assert!(library::contains_ignore_case("Hello World", "world"));
+    assert!(!library::contains_ignore_case("Hello World", "xyz"));
+    assert!(!library::contains_ignore_case("Hello World", "é"));
+
+    assert!(library::contains_ignore_case("ÉTÉ à Kyoto", "été"));
+    assert!(library::contains_ignore_case("ÉTÉ à Kyoto", "kyoto"));
+    assert!(library::contains_ignore_case("Café", "café"));
+    assert!(!library::contains_ignore_case("Café", "cafe"));
+
+    assert!(library::contains_ignore_case(
+        "Кино — Группа Крови",
+        "группа крови"
+    ));
+    assert!(library::contains_ignore_case("АБАБВ", "абв"));
+    assert!(!library::contains_ignore_case("АБАБВ", "абг"));
+
+    assert!(library::contains_ignore_case("🎵Кино—Été", "кино—été"));
+    assert!(!library::contains_ignore_case("é", "éé"));
+
+    assert!(library::contains_ignore_case(
+        "İSTANBUL",
+        "i\u{0307}stanbul"
+    ));
+    assert!(library::contains_ignore_case("İSTANBUL", "\u{0307}stan"));
+
+    // Non-ASCII filter remains active across multiple tag batches.
+    let (mut player, _) = player();
+    send(&mut player, Message::Filter("  КИНО  ".into()));
+    assert!(player.library.rows.is_empty());
+    let mut first = tags("music/c.mp3");
+    first.title = Some("Другое".into());
+    send(&mut player, Message::Tags(1, 0..3, Ok(Arc::from([first]))));
+    assert!(player.library.rows.is_empty());
+    let mut second = tags("music/d.mp3");
+    second.title = Some("Кино — Пачка сигарет".into());
+    send(&mut player, Message::Tags(1, 3..5, Ok(Arc::from([second]))));
+    assert_eq!(player.library.rows, [3]);
+    assert_eq!(player.library.filter, "  КИНО  ");
+}
+
+#[test]
+fn prune_cached_tags_retains_active_and_listing_entries_without_cliff_eviction() {
+    use std::collections::HashMap;
+
+    let listing = [
+        player_core::ListedTrack {
+            path: "music/keep_a.mp3".into(),
+            relative_folder: "".into(),
+        },
+        player_core::ListedTrack {
+            path: "music/keep_b.mp3".into(),
+            relative_folder: "".into(),
+        },
+    ];
+    let active = PathBuf::from("music/active.mp3");
+
+    let mut map = HashMap::new();
+    map.insert(active.clone(), tags("music/active.mp3"));
+    for track in &listing {
+        map.insert(track.path.clone(), tags(&track.path.to_string_lossy()));
+    }
+    for i in 0..7 {
+        let path = format!("music/stale_{i}.mp3");
+        map.insert(PathBuf::from(&path), tags(&path));
+    }
+
+    library::prune_cached_tags(&mut map, Some(active.as_path()), &listing, 6);
+    assert_eq!(map.len(), 6);
+    assert!(map.contains_key(&active));
+    for track in &listing {
+        assert!(map.contains_key(&track.path));
+    }
+    let surviving_stale = (0..7)
+        .filter(|i| map.contains_key(Path::new(&format!("music/stale_{i}.mp3"))))
+        .count();
+    assert_eq!(surviving_stale, 3);
+
+    // When protected entries alone exceed the cap, only unprotected entries are evicted.
+    let mut tight = HashMap::new();
+    tight.insert(active.clone(), tags("music/active.mp3"));
+    let listing_three = [
+        player_core::ListedTrack {
+            path: "music/l1.mp3".into(),
+            relative_folder: "".into(),
+        },
+        player_core::ListedTrack {
+            path: "music/l2.mp3".into(),
+            relative_folder: "".into(),
+        },
+        player_core::ListedTrack {
+            path: "music/l3.mp3".into(),
+            relative_folder: "".into(),
+        },
+    ];
+    for track in &listing_three {
+        tight.insert(track.path.clone(), tags(&track.path.to_string_lossy()));
+    }
+    for i in 0..4 {
+        let path = format!("music/extra_{i}.mp3");
+        tight.insert(PathBuf::from(&path), tags(&path));
+    }
+
+    library::prune_cached_tags(&mut tight, Some(active.as_path()), &listing_three, 2);
+    assert_eq!(tight.len(), 4);
+    assert!(tight.contains_key(&active));
+    for track in &listing_three {
+        assert!(tight.contains_key(&track.path));
+    }
+}
+
+#[test]
+fn install_bounds_cached_tags_on_folder_switch_and_playlist_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let active = root.join("active.wav");
+    let sub_a = sub.join("sub_a.wav");
+    let sub_b = sub.join("sub_b.wav");
+    for path in [&active, &sub_a, &sub_b] {
+        std::fs::write(path, []).unwrap();
+    }
+    let playlist_path = root.join("mix.m3u8");
+    std::fs::write(&playlist_path, "sub/sub_a.wav\nsub/sub_b.wav\n").unwrap();
+
+    let (mut player, _) = player();
+    let listed_msg = worker_result(player.update(Message::Picked(Some(root.to_owned()))));
+    send(&mut player, listed_msg);
+    player.playback = PlaybackState::Playing;
+    player.state.track = Some(active.clone());
+
+    let fill_over_cap = |player: &mut crate::Player, tag_prefix: &str| {
+        player
+            .library
+            .tags
+            .insert(active.clone(), tags(&active.to_string_lossy()));
+        player
+            .library
+            .tags
+            .insert(sub_a.clone(), tags(&sub_a.to_string_lossy()));
+        player
+            .library
+            .tags
+            .insert(sub_b.clone(), tags(&sub_b.to_string_lossy()));
+        let mut idx = 0;
+        while player.library.tags.len() < library::MAX_CACHED_TAGS + 25 {
+            let path = format!("{tag_prefix}_{idx}.mp3");
+            player
+                .library
+                .tags
+                .insert(PathBuf::from(&path), tags(&path));
+            idx += 1;
+        }
+    };
+
+    fill_over_cap(&mut player, "folder_stale");
+    let sub_msg = worker_result(player.update(Message::Folder(sub)));
+    send(&mut player, sub_msg);
+    assert_eq!(player.library.tags.len(), library::MAX_CACHED_TAGS);
+    assert!(player.library.tags.contains_key(&active));
+    assert!(player.library.tags.contains_key(&sub_a));
+    assert!(player.library.tags.contains_key(&sub_b));
+
+    fill_over_cap(&mut player, "playlist_stale");
+    let pl_msg = worker_result(player.update(Message::PickedPlaylist(Some(playlist_path))));
+    send(&mut player, pl_msg);
+    assert_eq!(player.library.tags.len(), library::MAX_CACHED_TAGS);
+    assert!(player.library.tags.contains_key(&active));
+    assert!(player.library.tags.contains_key(&sub_a));
+    assert!(player.library.tags.contains_key(&sub_b));
 }

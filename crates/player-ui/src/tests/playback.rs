@@ -54,7 +54,10 @@ fn preload_retries_after_command_pressure_but_not_after_a_file_error() {
     send(&mut player, Message::Tick);
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/c.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/c.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
     assert!(player.error.is_none());
     output.event(AudioEvent::Error(AudioError::Open {
@@ -118,7 +121,10 @@ fn restore_rebuilds_queue_and_waits_for_explicit_play() {
         [
             AudioCommand::Play("music/live/e.mp3".into()),
             AudioCommand::Seek(Duration::from_secs(17)),
-            AudioCommand::PreloadNext("music/a.FLAC".into())
+            AudioCommand::PreloadNext {
+                path: "music/a.FLAC".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
 }
@@ -135,7 +141,10 @@ fn enter_starts_selected_track_and_only_playing_adds_a_timer() {
         output.take(),
         [
             AudioCommand::Play("music/c.mp3".into()),
-            AudioCommand::PreloadNext("music/d.mp3".into()),
+            AudioCommand::PreloadNext {
+                path: "music/d.mp3".into(),
+                replay_gain: 1.0,
+            },
         ]
     );
     send(&mut player, Message::Tick);
@@ -170,7 +179,10 @@ fn track_changed_advances_once_and_preloads_without_restarting() {
         output.take(),
         [
             AudioCommand::Play("music/a.FLAC".into()),
-            AudioCommand::PreloadNext("music/c.mp3".into())
+            AudioCommand::PreloadNext {
+                path: "music/c.mp3".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
     output.playing("music/a.FLAC", 58);
@@ -183,14 +195,20 @@ fn track_changed_advances_once_and_preloads_without_restarting() {
     assert_eq!(player.state.position, Duration::from_secs(1));
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/d.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/d.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
     output.event(AudioEvent::TrackChanged("music/d.mp3".into()));
     output.playing("music/d.mp3", 0);
     send(&mut player, Message::Tick);
     assert_eq!(
         output.take(),
-        [AudioCommand::PreloadNext("music/live/e.mp3".into())]
+        [AudioCommand::PreloadNext {
+            path: "music/live/e.mp3".into(),
+            replay_gain: 1.0,
+        }]
     );
     output.event(AudioEvent::TrackChanged("music/live/e.mp3".into()));
     output.playing("music/live/e.mp3", 0);
@@ -241,7 +259,10 @@ fn shuffle_and_repeat_refresh_the_non_consuming_preload() {
     assert_eq!(player.queue.current(), player.queue.peek_next());
     assert_eq!(
         output.take().last(),
-        Some(&AudioCommand::PreloadNext("music/a.FLAC".into()))
+        Some(&AudioCommand::PreloadNext {
+            path: "music/a.FLAC".into(),
+            replay_gain: 1.0,
+        })
     );
     send(&mut player, Message::Repeat);
     assert_eq!(player.state.repeat, RepeatMode::Off);
@@ -344,7 +365,10 @@ fn reconnect_action_and_play_retry_recover_after_stream_failure() {
         [
             AudioCommand::Play("music/a.FLAC".into()),
             AudioCommand::Seek(Duration::from_secs(19)),
-            AudioCommand::PreloadNext("music/c.mp3".into())
+            AudioCommand::PreloadNext {
+                path: "music/c.mp3".into(),
+                replay_gain: 1.0,
+            }
         ]
     );
 }
@@ -391,4 +415,129 @@ fn replay_gain_mode_cycles_and_syncs_engine_gain() {
     assert_eq!(output.take(), [AudioCommand::SetReplayGain(1.0)]);
 
     drop(view::view(&player));
+}
+
+#[test]
+fn replay_gain_cycle_and_preload_propagate_next_track_gain() {
+    use player_core::{ReplayGain, ReplayGainMode};
+
+    let (mut player, output) = player();
+    let with_rg = |path, track_db, album_db| {
+        let mut meta = tags(path);
+        meta.replay_gain = ReplayGain {
+            track_gain_db: Some(track_db),
+            track_peak: Some(1.0),
+            album_gain_db: Some(album_db),
+            album_peak: Some(1.0),
+        };
+        meta
+    };
+    player
+        .library
+        .tags
+        .insert("music/a.FLAC".into(), with_rg("music/a.FLAC", -6.0, -3.0));
+    player
+        .library
+        .tags
+        .insert("music/c.mp3".into(), with_rg("music/c.mp3", -9.0, -4.0));
+    player
+        .library
+        .tags
+        .insert("music/d.mp3".into(), with_rg("music/d.mp3", -12.0, -2.0));
+
+    let a_track = 10_f32.powf(-6.0 / 20.0);
+    let a_album = 10_f32.powf(-3.0 / 20.0);
+    let c_track = 10_f32.powf(-9.0 / 20.0);
+    let c_album = 10_f32.powf(-4.0 / 20.0);
+    let d_album = 10_f32.powf(-2.0 / 20.0);
+    let new_d_album = 10_f32.powf(-5.0 / 20.0);
+
+    // Off mode preloads with unity gain.
+    send(&mut player, Message::Play);
+    assert_eq!(player.state.replay_gain, ReplayGainMode::Off);
+    assert_eq!(
+        output.take(),
+        [
+            AudioCommand::Play("music/a.FLAC".into()),
+            AudioCommand::PreloadNext {
+                path: "music/c.mp3".into(),
+                replay_gain: 1.0,
+            }
+        ]
+    );
+
+    // Track mode syncs current track gain and re-sends preloaded next track gain.
+    send(&mut player, Message::CycleReplayGain);
+    assert_eq!(player.state.replay_gain, ReplayGainMode::Track);
+    let cmds = output.take();
+    assert_eq!(cmds.len(), 2);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::SetReplayGain(g) if (g - a_track).abs() < 1e-5
+    ));
+    assert!(matches!(
+        &cmds[1],
+        AudioCommand::PreloadNext { path, replay_gain }
+            if path == Path::new("music/c.mp3") && (*replay_gain - c_track).abs() < 1e-5
+    ));
+
+    // Album mode syncs both current and preloaded next track album gains.
+    send(&mut player, Message::CycleReplayGain);
+    assert_eq!(player.state.replay_gain, ReplayGainMode::Album);
+    let cmds = output.take();
+    assert_eq!(cmds.len(), 2);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::SetReplayGain(g) if (g - a_album).abs() < 1e-5
+    ));
+    assert!(matches!(
+        &cmds[1],
+        AudioCommand::PreloadNext { path, replay_gain }
+            if path == Path::new("music/c.mp3") && (*replay_gain - c_album).abs() < 1e-5
+    ));
+
+    // Gapless transition relies on the preloaded gain for c.mp3 (no redundant SetReplayGain)
+    // and preloads d.mp3 with its album gain.
+    output.event(AudioEvent::TrackChanged("music/c.mp3".into()));
+    output.playing("music/c.mp3", 0);
+    send(&mut player, Message::Tick);
+    let cmds = output.take();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        AudioCommand::PreloadNext { path, replay_gain }
+            if path == Path::new("music/d.mp3") && (*replay_gain - d_album).abs() < 1e-5
+    ));
+
+    // Late tag arrival for preloaded d.mp3 refreshes its preloaded ReplayGain.
+    let generation = player.library.request;
+    send(
+        &mut player,
+        Message::Tags(
+            generation,
+            0..4,
+            Ok(std::sync::Arc::from([with_rg("music/d.mp3", -12.0, -5.0)])),
+        ),
+    );
+    let cmds = output.take();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        AudioCommand::PreloadNext { path, replay_gain }
+            if path == Path::new("music/d.mp3") && (*replay_gain - new_d_album).abs() < 1e-5
+    ));
+
+    // Cycling back to Off resets both active and preloaded gains to 1.0.
+    send(&mut player, Message::CycleReplayGain);
+    assert_eq!(player.state.replay_gain, ReplayGainMode::Off);
+    assert_eq!(
+        output.take(),
+        [
+            AudioCommand::SetReplayGain(1.0),
+            AudioCommand::PreloadNext {
+                path: "music/d.mp3".into(),
+                replay_gain: 1.0,
+            }
+        ]
+    );
 }

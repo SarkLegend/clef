@@ -23,7 +23,10 @@ fn seek_rewinds_pcm_already_queued_for_the_successor() {
     let second = wav(8000, 1, &[-8192, -16384]);
     let (mut decoder, mut output, events) = pipeline(100);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     // Warm past the initial fade-in at constant amplitude 0.25.
     output.render(&mut [0.0f32; 80], 2);
@@ -42,7 +45,10 @@ fn seek_rewinds_pcm_already_queued_for_the_successor() {
     let second2 = wav(8000, 1, &tail);
     let (mut decoder2, mut output2, events2) = pipeline(200);
     decoder2.command(AudioCommand::Play(first2.path().to_owned()));
-    decoder2.command(AudioCommand::PreloadNext(second2.path().to_owned()));
+    decoder2.command(AudioCommand::PreloadNext {
+        path: second2.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder2.pump();
     output2.render(&mut [0.0f32; 80], 2);
     decoder2.command(AudioCommand::Seek(Duration::from_micros(5_000)));
@@ -154,7 +160,10 @@ fn deleted_selection_stops_the_old_audio_and_discards_its_preload() {
     deleted.close().unwrap();
     let (mut decoder, mut output, events) = pipeline(12);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     decoder.command(AudioCommand::Play(path.clone()));
     let mut data = [1.0f32; 12];
@@ -174,10 +183,14 @@ fn replacing_a_preload_with_a_missing_track_cannot_play_the_old_choice() {
     let second = wav(8000, 1, &[-8192]);
     let (mut decoder, mut output, _events) = pipeline(44);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(
-        first.path().with_extension("missing.mp3"),
-    ));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
+    decoder.command(AudioCommand::PreloadNext {
+        path: first.path().with_extension("missing.mp3"),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     let mut data = vec![0.0f32; 84];
     output.render(&mut data, 2);
@@ -190,7 +203,10 @@ fn gapless_transition_keeps_pcm_contiguous_and_advances_once_on_consumption() {
     let second = wav(8000, 2, &[-16384, 8192, 8192, -8192]);
     let (mut decoder, mut output, events) = pipeline(50);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     assert_eq!(
         decoder.status.snapshot().track.as_deref(),
@@ -237,7 +253,10 @@ fn late_preload_fills_a_wrapped_ring_before_the_last_frame_drains() {
     decoder.command(AudioCommand::Play(first.path().to_owned()));
     decoder.pump();
     output.render(&mut vec![0f32; 82], 2);
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     let mut buffer = [0.0f32; 8];
     output.render(&mut buffer, 2);
@@ -297,7 +316,10 @@ fn failed_preload_and_invalid_gain_leave_current_audio_intact() {
     let bad = tempfile::Builder::new().suffix(".mp3").tempfile().unwrap();
     let (mut decoder, mut output, events) = pipeline(44);
     decoder.command(AudioCommand::Play(file.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(bad.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: bad.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.command(AudioCommand::SetVolume(f32::NAN));
     decoder.pump();
     let mut buffer = vec![0.0f32; 84];
@@ -326,7 +348,10 @@ fn resampled_mp3_runs_directly_into_native_rate_flac() {
     let second = flac();
     let (mut decoder, mut output, events) = pipeline(900);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump();
     // 4 * 1152 frames at 44.1 kHz occupy 836 output frames at 8 kHz.
     let mut buffer = [1.0f32; 1706];
@@ -363,7 +388,10 @@ fn mixed_format_gapless_chain_mp3_wav_ogg_m4a_flac() {
     let mut collected = Vec::new();
     let mut seen_events = Vec::new();
     for (next, frames_to_drain) in &stages {
-        decoder.command(AudioCommand::PreloadNext(next.clone()));
+        decoder.command(AudioCommand::PreloadNext {
+            path: next.clone(),
+            replay_gain: 1.0,
+        });
         decoder.pump();
         let mut buf = vec![0.0_f32; frames_to_drain * 2];
         output.render(&mut buf, 2);
@@ -412,7 +440,10 @@ fn cancel_preload_keeps_current_track_uninterrupted_before_and_after_queuing() {
     let second = wav(8000, 1, &[-8192; 10]);
     let (mut decoder, mut output, events) = pipeline(30);
     decoder.command(AudioCommand::Play(first.path().to_owned()));
-    decoder.command(AudioCommand::PreloadNext(second.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
     decoder.pump(); // fills first 30 frames only; next_at is None
     decoder.command(AudioCommand::CancelPreload);
     let mut out = vec![0.0_f32; 120];
@@ -437,7 +468,10 @@ fn cancel_preload_keeps_current_track_uninterrupted_before_and_after_queuing() {
     let second2 = wav(8000, 1, &[-8192; 10]);
     let (mut dec2, mut out2, ev2) = pipeline(100);
     dec2.command(AudioCommand::Play(first2.path().to_owned()));
-    dec2.command(AudioCommand::PreloadNext(second2.path().to_owned()));
+    dec2.command(AudioCommand::PreloadNext {
+        path: second2.path().to_owned(),
+        replay_gain: 1.0,
+    });
     dec2.pump(); // pushes all 50 frames of first2 and all 10 of second2; next_at = Some(50)
     // Consume 40 frames (5 ms) of first2 so fade-in settles, then remove the file on disk.
     out2.render(&mut vec![0.0_f32; 80], 2);
@@ -490,7 +524,10 @@ fn gapless_mixed_rate_transitions_stay_contiguous() -> Result<(), AudioError> {
     let mut total_frames = 0_usize;
     let mut buf = vec![0.0_f32; 512];
     for (i, track) in tracks.iter().enumerate().skip(1) {
-        decoder.command(AudioCommand::PreloadNext(track.path().to_owned()));
+        decoder.command(AudioCommand::PreloadNext {
+            path: track.path().to_owned(),
+            replay_gain: 1.0,
+        });
         let mut window_peak = 0.0_f32;
         while changed.len() < i {
             decoder.pump();
@@ -523,4 +560,124 @@ fn gapless_mixed_rate_transitions_stay_contiguous() -> Result<(), AudioError> {
             .collect::<Vec<_>>()
     );
     Ok(())
+}
+
+#[test]
+fn gapless_replay_gain_switches_atomically_at_boundary_with_zero_allocations() {
+    let first = wav(8000, 1, &[8192; 44]);
+    let second = wav(8000, 1, &[8192; 8]);
+    let (mut decoder, mut output, events) = pipeline(100);
+    decoder.command(AudioCommand::SetVolume(0.5));
+    decoder.command(AudioCommand::SetReplayGain(1.0));
+    decoder.command(AudioCommand::Play(first.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 2.0,
+    });
+    decoder.pump();
+    // Warm past the 40-frame (5 ms at 8 kHz) fade-in.
+    output.render(&mut [0.0_f32; 80], 2);
+
+    // Render 10 frames across the boundary (4 frames of track 1 + 6 of track 2).
+    let mut across = [0.0_f32; 20];
+    let info = allocation_counter::measure(|| {
+        output.render(&mut across, 2);
+    });
+    assert_eq!(info.count_total, 0);
+    // Track 1: 0.25 * 0.5 * 1.0 = 0.125; Track 2: 0.25 * 0.5 * 2.0 = 0.25.
+    assert_eq!(&across[..8], &[0.125; 8]);
+    assert_eq!(&across[8..], &[0.25; 12]);
+
+    decoder.pump();
+    let snapshot = decoder.status.snapshot();
+    assert_eq!(snapshot.track.as_deref(), Some(second.path()));
+    assert_eq!(snapshot.volume, 0.5);
+    assert!((output.clock.gain() - 1.0).abs() < 1e-6);
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, AudioEvent::TrackChanged(path) if path == second.path()))
+    );
+}
+
+#[test]
+fn preload_gain_updates_when_buffered_and_survives_volume_seek_and_invalid_gain() {
+    let first = wav(8000, 1, &[8192; 44]);
+    let second = wav(8000, 1, &[8192; 4]);
+    let (mut decoder, mut output, events) = pipeline(100);
+    decoder.command(AudioCommand::SetVolume(0.5));
+    decoder.command(AudioCommand::Play(first.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.5,
+    });
+    decoder.pump();
+
+    // Invalid preload gain emits an error without altering active or preloaded gain.
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 12.0,
+    });
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: f32::NAN,
+    });
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| matches!(e, AudioEvent::Error(AudioError::InvalidReplayGain(_))))
+            .count(),
+        2
+    );
+
+    // Updating replay_gain for the already-buffered successor and volume must
+    // update the scheduled transition gain without reopening or fading.
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 2.0,
+    });
+    decoder.command(AudioCommand::SetVolume(0.4));
+    output.render(&mut [0.0_f32; 80], 2);
+    let mut buffered = [0.0_f32; 16];
+    output.render(&mut buffered, 2);
+    for &sample in &buffered[..8] {
+        assert!((sample - 0.1).abs() < 1e-6, "sample={sample}");
+    }
+    for &sample in &buffered[8..] {
+        assert!((sample - 0.2).abs() < 1e-6, "sample={sample}");
+    }
+
+    // Re-reaching the boundary after Seek preserves the updated next_replay_gain.
+    let first2 = wav(8000, 1, &[8192; 44]);
+    let second2 = wav(8000, 1, &[8192; 6]);
+    let (mut dec2, mut out2, _) = pipeline(100);
+    dec2.command(AudioCommand::SetVolume(0.5));
+    dec2.command(AudioCommand::Play(first2.path().to_owned()));
+    dec2.command(AudioCommand::PreloadNext {
+        path: second2.path().to_owned(),
+        replay_gain: 1.5,
+    });
+    dec2.pump();
+    dec2.command(AudioCommand::PreloadNext {
+        path: second2.path().to_owned(),
+        replay_gain: 2.0,
+    });
+    dec2.command(AudioCommand::SetVolume(0.4));
+    dec2.command(AudioCommand::Seek(Duration::ZERO));
+    dec2.pump();
+    out2.render(&mut [0.0_f32; 80], 2);
+    let mut across = [0.0_f32; 16];
+    out2.render(&mut across, 2);
+    for &sample in &across[..8] {
+        assert!((sample - 0.1).abs() < 1e-6, "sample={sample}");
+    }
+    for &sample in &across[8..] {
+        assert!((sample - 0.2).abs() < 1e-6, "sample={sample}");
+    }
+    dec2.pump();
+    assert_eq!(
+        dec2.status.snapshot().track.as_deref(),
+        Some(second2.path())
+    );
+    assert!((out2.clock.gain() - 0.8).abs() < 1e-6);
 }
