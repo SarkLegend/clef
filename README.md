@@ -6,7 +6,7 @@
 [![Iced 0.14](https://img.shields.io/badge/Iced-0.14-3B82F6.svg)](https://iced.rs/)
 [![Platform](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-x64-0078D6.svg)](#requirements)
 [![Database / WebView](https://img.shields.io/badge/DB%20%2F%20WebView-Zero-2ea44f.svg)](#architecture)
-[![Portable Binary](https://img.shields.io/badge/Clef.exe-7.98%20MiB-1f6feb.svg)](#quick-start)
+[![Portable Binary](docs/badge-clef-size.svg)](#quick-start)
 
 Clef browses local folders directly from the filesystem, decodes audio on a dedicated Symphonia thread into a lock-free `ringbuf` SPSC buffer, and renders a dark native Iced interface with zero database, zero webview, zero JavaScript, and zero WebAssembly.
 
