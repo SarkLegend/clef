@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf, Prefix},
@@ -6,7 +7,7 @@ use std::{
 
 use tempfile::NamedTempFile;
 
-use crate::CoreError;
+use crate::{CoreError, FileStamp};
 
 /// Controls whether saved playlist entries are written relative to the playlist
 /// file or as normalized absolute paths.
@@ -38,6 +39,24 @@ impl Playlist {
     /// # Errors
     /// Returns an I/O error if the playlist file cannot be read as UTF-8 text.
     pub fn load(path: &Path) -> Result<Self, CoreError> {
+        Self::load_inner(path, None)
+    }
+
+    /// Loads a UTF-8 `.m3u` or `.m3u8` playlist and collects modification time
+    /// and file size stamps for every existing file entry.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the playlist file cannot be read as UTF-8 text.
+    pub fn load_with_stamps(path: &Path) -> Result<(Self, HashMap<PathBuf, FileStamp>), CoreError> {
+        let mut stamps = HashMap::new();
+        let playlist = Self::load_inner(path, Some(&mut stamps))?;
+        Ok((playlist, stamps))
+    }
+
+    fn load_inner(
+        path: &Path,
+        mut stamps: Option<&mut HashMap<PathBuf, FileStamp>>,
+    ) -> Result<Self, CoreError> {
         let content = fs::read_to_string(path).map_err(|source| CoreError::io(path, source))?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
         let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
@@ -55,10 +74,20 @@ impl Playlist {
             } else {
                 normalize_path(&base.join(entry_path))
             };
-            if fs::metadata(&resolved).is_ok_and(|meta| meta.is_file()) {
-                entries.push(resolved);
-            } else {
-                missing.push(resolved);
+            match fs::metadata(&resolved) {
+                Ok(meta) if meta.is_file() => {
+                    if let Some(map) = stamps.as_deref_mut()
+                        && let Some(stamp) = FileStamp::from_metadata(&meta)
+                    {
+                        if let Some(slot) = map.get_mut(&resolved) {
+                            *slot = stamp;
+                        } else {
+                            map.insert(resolved.clone(), stamp);
+                        }
+                    }
+                    entries.push(resolved);
+                }
+                _ => missing.push(resolved),
             }
         }
 

@@ -12,7 +12,7 @@ pub enum Action {
 
 pub(crate) fn format_tooltip(playback: PlaybackState, title: Option<&str>) -> String {
     if matches!(playback, PlaybackState::Playing | PlaybackState::Paused)
-        && let Some(title) = title.filter(|t| !t.is_empty())
+        && let Some(title) = crate::library::non_empty(title)
     {
         format!("Clef \u{2014} {title}")
     } else {

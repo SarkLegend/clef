@@ -218,3 +218,396 @@ fn rapid_replays_do_not_deliver_errors_from_superseded_requests() -> Result<(), 
     );
     Ok(())
 }
+
+enum FailedReconnectCommand {
+    Play,
+    Restart,
+    Resume,
+}
+
+fn assert_failed_auto_reconnect_keeps_generation_in_sync(
+    kind: FailedReconnectCommand,
+) -> Result<(), AudioError> {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct MockStream;
+    impl cpal::traits::StreamTrait for MockStream {
+        fn play(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+        fn pause(&self) -> Result<(), cpal::Error> {
+            Ok(())
+        }
+        fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
+            Ok(256)
+        }
+        fn now(&self) -> cpal::StreamInstant {
+            cpal::StreamInstant::ZERO
+        }
+    }
+
+    let track1 = wav(8000, 1, &vec![8192_i16; 1600]);
+    let track2 = wav(8000, 1, &vec![4096_i16; 400]);
+    let fail_open = Arc::new(AtomicBool::new(false));
+    let rebuilt_output = Arc::new(Mutex::new(None));
+
+    let opener_fail = fail_open.clone();
+    let opener_out = rebuilt_output.clone();
+    let opener: StreamOpener = Box::new(move |pipeline| {
+        if opener_fail.load(Ordering::SeqCst) {
+            return Err(AudioError::NoOutputDevice);
+        }
+        let out = pipeline.rebuild(8000, 4000)?;
+        *opener_out.lock().unwrap() = Some(out);
+        Ok(Box::new(MockStream))
+    });
+
+    let (engine, initial_out) = AudioEngine::spawn_recoverable(8000, Box::new(MockStream), opener)?;
+    engine.send(AudioCommand::Play(track1.path().to_owned()))?;
+    wait_for_event(
+        &engine,
+        |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing),
+    );
+
+    initial_out
+        .clock
+        .report_error(cpal::ErrorKind::DeviceNotAvailable);
+    wait_for_event(&engine, |e| {
+        matches!(e, AudioEvent::Error(AudioError::StreamFailed))
+    });
+
+    fail_open.store(true, Ordering::SeqCst);
+    match kind {
+        FailedReconnectCommand::Play => {
+            engine.send(AudioCommand::Play(track1.path().to_owned()))?;
+        }
+        FailedReconnectCommand::Restart => {
+            engine.play_at(track1.path().to_owned(), Duration::from_millis(10), false)?;
+        }
+        FailedReconnectCommand::Resume => {
+            engine.send(AudioCommand::Resume)?;
+        }
+    }
+    wait_for_event(&engine, |e| {
+        matches!(e, AudioEvent::Error(AudioError::NoOutputDevice))
+    });
+
+    fail_open.store(false, Ordering::SeqCst);
+    engine.send(AudioCommand::Reconnect)?;
+    engine.send(AudioCommand::Play(track1.path().to_owned()))?;
+    engine.send(AudioCommand::PreloadNext {
+        path: track2.path().to_owned(),
+        replay_gain: 1.0,
+    })?;
+    engine.send(AudioCommand::SetVolume(0.75))?;
+    wait_for_event(&engine, |e| {
+        matches!(
+            e,
+            AudioEvent::Snapshot(s)
+                if s.state == PlaybackState::Playing
+                    && s.track.as_deref() == Some(track1.path())
+                    && s.volume.to_bits() == 0.75_f32.to_bits()
+        )
+    });
+
+    let mut new_out = rebuilt_output.lock().unwrap().take().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_track_changed = false;
+    let mut saw_end_of_track = false;
+    let mut buf = [0.0_f32; 256];
+    while !(saw_track_changed && saw_end_of_track) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing events: track_changed={saw_track_changed}, end_of_track={saw_end_of_track}"
+        );
+        let before = new_out.clock.consumed();
+        new_out.render(&mut buf, 2);
+        while let Some(event) = engine.try_event()? {
+            match event {
+                AudioEvent::TrackChanged(path) if path == track2.path() => {
+                    saw_track_changed = true;
+                }
+                AudioEvent::EndOfTrack => {
+                    saw_end_of_track = true;
+                }
+                _ => {}
+            }
+        }
+        if new_out.clock.consumed() == before {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(saw_track_changed && saw_end_of_track);
+    Ok(())
+}
+
+#[test]
+fn failed_auto_reconnect_on_play_keeps_generation_in_sync() -> Result<(), AudioError> {
+    assert_failed_auto_reconnect_keeps_generation_in_sync(FailedReconnectCommand::Play)
+}
+
+#[test]
+fn failed_auto_reconnect_on_play_at_keeps_generation_in_sync() -> Result<(), AudioError> {
+    assert_failed_auto_reconnect_keeps_generation_in_sync(FailedReconnectCommand::Restart)
+}
+
+#[test]
+fn failed_auto_reconnect_on_resume_keeps_generation_in_sync() -> Result<(), AudioError> {
+    assert_failed_auto_reconnect_keeps_generation_in_sync(FailedReconnectCommand::Resume)
+}
+
+struct NoopMockStream;
+impl cpal::traits::StreamTrait for NoopMockStream {
+    fn play(&self) -> Result<(), cpal::Error> {
+        Ok(())
+    }
+    fn pause(&self) -> Result<(), cpal::Error> {
+        Ok(())
+    }
+    fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
+        Ok(256)
+    }
+    fn now(&self) -> cpal::StreamInstant {
+        cpal::StreamInstant::ZERO
+    }
+}
+
+fn copy_m4a(dir: &std::path::Path, name: &str, frames: usize) -> std::path::PathBuf {
+    let chunk = vec![8192_i16; frames];
+    let temp = super::fixtures::m4a_alac(8000, &[&chunk]);
+    let dest = dir.join(name);
+    std::fs::copy(temp.path(), &dest).unwrap();
+    dest
+}
+
+fn consume_frames(output: &mut crate::output::Output, target: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while output.clock.consumed() < target {
+        let need = usize::try_from(target - output.clock.consumed()).unwrap();
+        let mut rendered = vec![0.0_f32; need * 2];
+        output.render(&mut rendered, 2);
+        if output.clock.consumed() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "decoder did not fill {target} frames"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn assert_play_after_reconnect_works(
+    engine: &AudioEngine,
+    output: &mut crate::output::Output,
+    valid: &std::path::Path,
+) -> Result<(), AudioError> {
+    engine.send(AudioCommand::Play(valid.to_owned()))?;
+    wait_for_event(
+        engine,
+        |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing && s.track.as_deref() == Some(valid)),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut peak = 0.0_f32;
+    let mut saw_eof = false;
+    let mut buf = [0.0_f32; 512];
+    while !saw_eof {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "valid track did not play to EOF after reconnect"
+        );
+        output.render(&mut buf, 2);
+        for &s in &buf {
+            peak = peak.max(s.abs());
+        }
+        while let Some(event) = engine.try_event()? {
+            if matches!(event, AudioEvent::EndOfTrack) {
+                saw_eof = true;
+            }
+        }
+        if !saw_eof {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(peak > 0.05, "expected non-zero PCM, peak={peak}");
+    Ok(())
+}
+
+#[test]
+fn reconnect_and_auto_reconnect_recover_when_current_track_was_deleted() -> Result<(), AudioError> {
+    use std::sync::{Arc, Mutex};
+
+    for mode in ["reconnect", "play", "play_at"] {
+        let dir = tempfile::tempdir().unwrap();
+        let current = copy_m4a(dir.path(), "current.m4a", 400);
+        let valid = wav(8000, 1, &vec![8192_i16; 600]);
+        let rebuilt_output = Arc::new(Mutex::new(None));
+        let opener_out = rebuilt_output.clone();
+        let opener: StreamOpener = Box::new(move |pipeline| {
+            let out = pipeline.rebuild(16_000, 4000)?;
+            *opener_out.lock().unwrap() = Some(out);
+            Ok(Box::new(NoopMockStream))
+        });
+
+        let (engine, mut initial_out) =
+            AudioEngine::spawn_recoverable(8000, Box::new(NoopMockStream), opener)?;
+        engine.send(AudioCommand::Play(current.clone()))?;
+        engine.send(AudioCommand::SetVolume(0.75))?;
+        wait_for_event(
+            &engine,
+            |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing && s.volume.to_bits() == 0.75_f32.to_bits()),
+        );
+        consume_frames(&mut initial_out, 80);
+        std::fs::remove_file(&current).unwrap();
+
+        initial_out
+            .clock
+            .report_error(cpal::ErrorKind::DeviceNotAvailable);
+        wait_for_event(&engine, |e| {
+            matches!(e, AudioEvent::Error(AudioError::StreamFailed))
+        });
+
+        match mode {
+            "reconnect" => engine.send(AudioCommand::Reconnect)?,
+            "play" => engine.send(AudioCommand::Play(valid.path().to_owned()))?,
+            "play_at" => {
+                engine.play_at(valid.path().to_owned(), Duration::ZERO, false)?;
+            }
+            _ => unreachable!(),
+        }
+
+        if mode == "reconnect" {
+            wait_for_event(
+                &engine,
+                |e| matches!(e, AudioEvent::Error(AudioError::Open { path, .. }) if path == &current),
+            );
+            assert_eq!(engine.sample_rate(), 16_000, "mode={mode}");
+            let mut new_out = rebuilt_output.lock().unwrap().take().unwrap();
+            let snap = engine.snapshot();
+            assert_eq!(snap.state, PlaybackState::Stopped);
+            assert_eq!(snap.track, None);
+            assert_eq!(snap.position, Duration::ZERO);
+            assert_play_after_reconnect_works(&engine, &mut new_out, valid.path())?;
+        } else {
+            // Play/play_at advance generation before rebuild runs, so the old
+            // current track's Open error is filtered as superseded while the
+            // rebuilt stream switches to 16 kHz and plays the new track cleanly.
+            wait_for_event(
+                &engine,
+                |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing && s.track.as_deref() == Some(valid.path())),
+            );
+            assert_eq!(engine.sample_rate(), 16_000, "mode={mode}");
+            let mut new_out = rebuilt_output.lock().unwrap().take().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut peak = 0.0_f32;
+            let mut saw_eof = false;
+            let mut buf = [0.0_f32; 512];
+            while !saw_eof {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mode={mode} did not play valid track to EOF"
+                );
+                new_out.render(&mut buf, 2);
+                for &s in &buf {
+                    peak = peak.max(s.abs());
+                }
+                while let Some(event) = engine.try_event()? {
+                    if matches!(event, AudioEvent::EndOfTrack) {
+                        saw_eof = true;
+                    }
+                }
+                if !saw_eof {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(
+                peak > 0.05,
+                "mode={mode} expected non-zero PCM, peak={peak}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reconnect_recovers_when_preloaded_next_track_was_deleted() -> Result<(), AudioError> {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let current = wav(8000, 1, &vec![8192_i16; 600]);
+    let next = copy_m4a(dir.path(), "next.m4a", 200);
+    let valid = wav(8000, 1, &vec![4096_i16; 600]);
+    let rebuilt_output = Arc::new(Mutex::new(None));
+    let opener_out = rebuilt_output.clone();
+    let opener: StreamOpener = Box::new(move |pipeline| {
+        let out = pipeline.rebuild(16_000, 4000)?;
+        *opener_out.lock().unwrap() = Some(out);
+        Ok(Box::new(NoopMockStream))
+    });
+
+    let (engine, mut initial_out) =
+        AudioEngine::spawn_recoverable(8000, Box::new(NoopMockStream), opener)?;
+    engine.send(AudioCommand::Play(current.path().to_owned()))?;
+    engine.send(AudioCommand::PreloadNext {
+        path: next.clone(),
+        replay_gain: 1.0,
+    })?;
+    engine.send(AudioCommand::SetVolume(0.75))?;
+    wait_for_event(
+        &engine,
+        |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing && s.volume.to_bits() == 0.75_f32.to_bits()),
+    );
+    consume_frames(&mut initial_out, 80); // 10 ms at 8 kHz
+    std::fs::remove_file(&next).unwrap();
+
+    initial_out
+        .clock
+        .report_error(cpal::ErrorKind::DeviceNotAvailable);
+    wait_for_event(&engine, |e| {
+        matches!(e, AudioEvent::Error(AudioError::StreamFailed))
+    });
+
+    engine.send(AudioCommand::Reconnect)?;
+    wait_for_event(
+        &engine,
+        |e| matches!(e, AudioEvent::Error(AudioError::Open { path, .. }) if path == &next),
+    );
+    assert_eq!(engine.sample_rate(), 16_000);
+    let snap = engine.snapshot();
+    assert_eq!(snap.track.as_deref(), Some(current.path()));
+    assert_eq!(snap.position, Duration::from_millis(10));
+
+    let mut new_out = rebuilt_output.lock().unwrap().take().unwrap();
+    engine.send(AudioCommand::Resume)?;
+    wait_for_event(
+        &engine,
+        |e| matches!(e, AudioEvent::Snapshot(s) if s.state == PlaybackState::Playing),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_eof = false;
+    let mut buf = [0.0_f32; 512];
+    while !saw_eof {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "current did not reach EOF"
+        );
+        new_out.render(&mut buf, 2);
+        while let Some(event) = engine.try_event()? {
+            assert!(
+                !matches!(event, AudioEvent::TrackChanged(_)),
+                "deleted next track should not play: {event:?}"
+            );
+            if matches!(event, AudioEvent::EndOfTrack) {
+                saw_eof = true;
+            }
+        }
+        if !saw_eof {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    assert_play_after_reconnect_works(&engine, &mut new_out, valid.path())?;
+    Ok(())
+}

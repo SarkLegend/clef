@@ -7,7 +7,7 @@
 [![Platform: Win | Linux | macOS](docs/badge-platform.svg)](#requirements)
 [![DB / WebView: Zero](docs/badge-deps.svg)](#architecture)
 [![Clef.exe: 7.98 MiB](docs/badge-clef-size.svg)](#download)
-[![Version v0.3.2](docs/badge-version.svg)](https://github.com/SarkLegend/clef/releases/tag/v0.3.2)
+[![Version v0.4.0](docs/badge-version.svg)](https://github.com/SarkLegend/clef/releases/tag/v0.4.0)
 
 Clef browses local folders straight from the filesystem, decodes audio on a dedicated Symphonia thread into a lock-free `ringbuf` SPSC buffer, and renders a dark native Iced interface with zero database, zero webview, zero JavaScript, and zero WebAssembly.
 
@@ -136,7 +136,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All 177 tests pass with 1 ignored HiDPI benchmark (`51` `audio-engine`, `57` `player-core`, `69` `player-ui`).
+All 226 tests pass with 1 ignored HiDPI benchmark (`60` `audio-engine`, `72` `player-core`, `94` `player-ui`).
 
 ### CI and Releases
 

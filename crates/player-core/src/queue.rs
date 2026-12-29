@@ -76,9 +76,9 @@ impl QueueManager {
     }
 
     /// Replace the part of a filtered list affected by a metadata update.
-    /// Paths in a folder listing are unique. Preserve shuffle history when
-    /// the same files are reordered, and start a new shuffle if membership changes.
-    /// Returns whether any entries changed.
+    /// Playlists may repeat paths; each occurrence keeps its own slot. Preserve
+    /// shuffle history when the same files are reordered, and start a new shuffle
+    /// if membership changes. Returns whether any entries changed.
     ///
     /// # Panics
     /// Panics if the range is outside the current list.
@@ -107,14 +107,15 @@ impl QueueManager {
         if let Some(order) = &mut self.order
             && previous.len() == replacement.len()
         {
-            let mut indices: HashMap<_, _> = replacement
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (path, range.start + i))
-                .collect();
+            // Playlists may repeat a path, so remap each occurrence 1-to-1.
+            let mut indices: HashMap<&PathBuf, VecDeque<usize>> =
+                HashMap::with_capacity(replacement.len());
+            for (i, path) in replacement.iter().enumerate() {
+                indices.entry(path).or_default().push_back(range.start + i);
+            }
             if let Some(remap) = previous
                 .iter()
-                .map(|path| indices.remove(path))
+                .map(|path| indices.get_mut(path)?.pop_front())
                 .collect::<Option<Vec<_>>>()
             {
                 for index in order.iter_mut().filter(|i| range.contains(i)) {
@@ -186,34 +187,30 @@ impl QueueManager {
         self.up_next.len()
     }
 
+    /// Iterates up to `limit` upcoming tracks in playback order without cloning paths.
+    pub fn upcoming_iter(&self, limit: usize) -> impl Iterator<Item = (&Path, QueueEntryKind)> {
+        let up_next = self
+            .up_next
+            .iter()
+            .map(|path| (path.as_path(), QueueEntryKind::UpNext));
+        let start = self.upcoming_tail_start();
+        let end = self.order_len();
+        let queued = (start..end).filter_map(|pos| {
+            let track_idx = self.index_at(pos)?;
+            let path = self.tracks.get(track_idx)?;
+            Some((path.as_path(), QueueEntryKind::Queued))
+        });
+        up_next.chain(queued).take(limit)
+    }
+
     /// Returns up to `limit` upcoming tracks in playback order.
     #[must_use]
     pub fn upcoming_take(&self, limit: usize) -> Vec<UpcomingTrack> {
         let mut out = Vec::with_capacity(self.upcoming_len().min(limit));
-        for path in self.up_next.iter().take(limit) {
-            out.push(UpcomingTrack {
-                path: path.clone(),
-                kind: QueueEntryKind::UpNext,
-            });
-        }
-        if out.len() >= limit {
-            return out;
-        }
-        let start = self.upcoming_tail_start();
-        let end = self.order_len();
-        for pos in start..end {
-            if out.len() >= limit {
-                break;
-            }
-            if let Some(track_idx) = self.index_at(pos)
-                && let Some(path) = self.tracks.get(track_idx)
-            {
-                out.push(UpcomingTrack {
-                    path: path.clone(),
-                    kind: QueueEntryKind::Queued,
-                });
-            }
-        }
+        out.extend(self.upcoming_iter(limit).map(|(path, kind)| UpcomingTrack {
+            path: path.to_owned(),
+            kind,
+        }));
         out
     }
 
@@ -414,6 +411,11 @@ impl QueueManager {
         if let Some(path) = self.up_next.front() {
             return Some(path.as_path());
         }
+        if self.repeat == RepeatMode::One
+            && let Some(path) = self.current_override.as_deref()
+        {
+            return Some(path);
+        }
         self.tracks
             .get(self.index_at(self.next_position()?)?)
             .map(PathBuf::as_path)
@@ -425,6 +427,9 @@ impl QueueManager {
             self.current_override = Some(path);
             return self.current();
         }
+        if self.repeat == RepeatMode::One && self.current_override.is_some() {
+            return self.current();
+        }
         self.current_override = None;
         self.position = Some(self.next_position()?);
         self.current()
@@ -432,6 +437,9 @@ impl QueueManager {
 
     fn previous_position(&self) -> Option<usize> {
         let position = self.position?;
+        if self.current_override.is_some() {
+            return Some(position);
+        }
         match self.repeat {
             RepeatMode::One => Some(position),
             RepeatMode::All if position == 0 => self.order_len().checked_sub(1),
@@ -441,6 +449,11 @@ impl QueueManager {
 
     /// Check the previous path before committing a transport command.
     pub fn peek_previous(&self) -> Option<&Path> {
+        if self.repeat == RepeatMode::One
+            && let Some(path) = self.current_override.as_deref()
+        {
+            return Some(path);
+        }
         self.tracks
             .get(self.index_at(self.previous_position()?)?)
             .map(PathBuf::as_path)
@@ -448,8 +461,13 @@ impl QueueManager {
 
     /// Retraces the playback order. Repeat-one keeps the current selection.
     pub fn prev_track(&mut self) -> Option<&Path> {
+        if self.repeat == RepeatMode::One && self.current_override.is_some() {
+            return self.current();
+        }
+        let position = self.previous_position()?;
+        self.tracks.get(self.index_at(position)?)?;
         self.current_override = None;
-        self.position = Some(self.previous_position()?);
+        self.position = Some(position);
         self.current()
     }
 }

@@ -54,6 +54,12 @@ impl Default for Preload {
     }
 }
 
+impl Preload {
+    pub(crate) fn needs_retry(&self) -> bool {
+        self.retry
+    }
+}
+
 impl Player {
     pub fn duration(&self) -> Option<Duration> {
         self.engine_duration

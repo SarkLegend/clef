@@ -496,6 +496,13 @@ fn media_cover_diff_and_temp_file_lifecycle() {
     let path = dir.path().join("cover test.png");
     let url = media::cover_file_url(&path);
     assert!(url.starts_with("file://"));
+    #[cfg(windows)]
+    {
+        let stripped = url.trim_start_matches("file://");
+        assert!(!stripped.contains('/'), "url={url}");
+        assert!(!stripped.starts_with(r"\\?\"), "url={url}");
+        assert!(stripped.ends_with(r"\cover test.png"), "url={url}");
+    }
     #[cfg(not(windows))]
     assert!(url.contains("%20"));
 
@@ -620,4 +627,265 @@ fn external_drop_preserves_active_root_for_visible_filtered_and_subfolder_tracks
     ));
     assert_eq!(player.state.root_folder.as_deref(), Some(outside.as_path()));
     assert!(output.take().contains(&AudioCommand::Play(d)));
+}
+
+#[test]
+fn cover_file_url_normalizes_windows_paths_for_souvlaki_and_encodes_unix_uris() {
+    let drive_cases = [
+        (
+            r"C:\Users\Alice\Temp\clef-cover-1.png",
+            r"file://C:\Users\Alice\Temp\clef-cover-1.png",
+        ),
+        (
+            r"\\?\C:\Users\Alice\Temp\clef-cover-1.png",
+            r"file://C:\Users\Alice\Temp\clef-cover-1.png",
+        ),
+        (
+            r"\\?\UNC\server\share\dir\..\cover.png",
+            r"file://\\server\share\cover.png",
+        ),
+        (
+            r"\\?\unc\server\share\..\..\cover.png",
+            r"file://\\server\share\cover.png",
+        ),
+        (
+            r"\\server\share\dir\cover.png",
+            r"file://\\server\share\dir\cover.png",
+        ),
+        (
+            r"C:/Users/Alice Bob #1 %20/Temp/café.png",
+            r"file://C:\Users\Alice Bob #1 %20\Temp\café.png",
+        ),
+        (
+            r"C:\Users\\Alice\.\sub\..\clef-cover-1.png",
+            r"file://C:\Users\Alice\clef-cover-1.png",
+        ),
+    ];
+    for (input, expected) in drive_cases {
+        let got = media::windows_cover_url(Path::new(input));
+        assert_eq!(got, expected, "input={input}");
+        let stripped = got.trim_start_matches("file://");
+        assert!(!stripped.contains('/'), "input={input}, got={got}");
+        assert!(!stripped.starts_with(r"\\?\"), "input={input}, got={got}");
+    }
+
+    // Ensure multibyte UTF-8 immediately after `\\?\` never panics on prefix checks.
+    assert_eq!(
+        media::windows_cover_url(Path::new(r"\\?\a🎵\cover.png")),
+        r"file://a🎵\cover.png"
+    );
+
+    assert_eq!(
+        media::unix_cover_url(Path::new("/tmp/cover test #1 %20 café.png")),
+        "file:///tmp/cover%20test%20%231%20%2520%20caf%C3%A9.png"
+    );
+}
+
+#[test]
+fn normalize_windows_path_strips_verbatim_prefixes_and_collapses_segments() {
+    for (input, expected) in [
+        (r"\\?\C:\Music\a.flac", r"C:\Music\a.flac"),
+        (
+            r"\\?\UNC\server\share\Music\a.flac",
+            r"\\server\share\Music\a.flac",
+        ),
+        (r"C:/Music\\Album//a.flac", r"C:\Music\Album\a.flac"),
+        (r"C:\Music\.\Album\..\a.flac", r"C:\Music\a.flac"),
+        (r"//server/share/x/../a.flac", r"\\server\share\a.flac"),
+    ] {
+        assert_eq!(
+            media::normalize_windows_path(Path::new(input)),
+            expected,
+            "input={input}"
+        );
+    }
+}
+
+#[test]
+fn cover_temp_file_write_failure_clears_previous_artwork() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cover.png");
+    let mut temp = media::CoverTempFile::new(path.clone());
+    temp.write(b"old");
+    assert!(temp.active_url().is_some());
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+    temp.write(b"new");
+    assert!(temp.active_url().is_none());
+    assert!(!path.exists());
+}
+
+#[test]
+fn cover_temp_file_retries_failed_removal_on_clear_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cover-lock.png");
+
+    let obstruct = |p: &Path| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(p)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+        }
+    };
+    let release = |#[allow(unused_variables)] lock, #[allow(unused_variables)] p: &Path| {
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(not(windows))]
+        {
+            let _ = lock;
+            std::fs::remove_dir(p).unwrap();
+            std::fs::write(p, b"old").unwrap();
+        }
+    };
+
+    // Case 1: failed clear() suppresses active_url() and retries on next clear().
+    let mut temp = media::CoverTempFile::new(path.clone());
+    temp.write(b"old");
+    assert!(path.exists());
+    assert!(temp.active_url().is_some());
+    let lock = obstruct(&path);
+    temp.clear();
+    assert!(temp.active_url().is_none());
+    assert!(path.exists());
+    release(lock, &path);
+    temp.clear();
+    assert!(!path.exists());
+    assert!(temp.active_url().is_none());
+
+    // Case 2: failed clear() retries deletion on Drop.
+    let mut temp = media::CoverTempFile::new(path.clone());
+    temp.write(b"old2");
+    let lock = obstruct(&path);
+    temp.clear();
+    assert!(temp.active_url().is_none());
+    assert!(path.exists());
+    release(lock, &path);
+    drop(temp);
+    assert!(!path.exists());
+
+    // Case 3 (Windows): failed write() while locked clears published URL and retries on Drop.
+    #[cfg(windows)]
+    {
+        let mut temp = media::CoverTempFile::new(path.clone());
+        temp.write(b"old3");
+        let lock = obstruct(&path);
+        temp.write(b"new3");
+        assert!(temp.active_url().is_none());
+        assert!(path.exists());
+        drop(lock);
+        drop(temp);
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn cover_temp_file_not_found_clears_state_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cover-gone.png");
+    let mut temp = media::CoverTempFile::new(path.clone());
+    temp.write(b"old");
+    std::fs::remove_file(&path).unwrap();
+    temp.clear();
+    assert!(temp.active_url().is_none());
+
+    // Unrelated file written afterward at the same path must not be deleted.
+    std::fs::write(&path, b"sentinel").unwrap();
+    temp.clear();
+    drop(temp);
+    assert!(path.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), b"sentinel");
+}
+
+#[test]
+fn empty_and_whitespace_tags_fall_back_in_media_tray_and_views() {
+    let blank = player_core::TrackMetadata {
+        title: Some("   ".into()),
+        artist: Some(String::new()),
+        album: Some(" \t ".into()),
+        ..tags("music/a.FLAC")
+    };
+    let padded = player_core::TrackMetadata {
+        title: Some("  Song  ".into()),
+        artist: Some("  Band  ".into()),
+        album: Some("  LP  ".into()),
+        ..tags("music/a.FLAC")
+    };
+
+    let mut last = None;
+    let path = Path::new("music/track.flac");
+    let first = media::diff_details(&mut last, Some(path), Some(&blank), None);
+    assert!(matches!(
+        first,
+        media::MetadataUpdate::Set(ref d) if d.title == "track.flac" && d.artist.is_empty() && d.album.is_empty()
+    ));
+    let second = media::diff_details(&mut last, Some(path), Some(&padded), None);
+    assert!(matches!(
+        second,
+        media::MetadataUpdate::Set(ref d) if d.title == "Song" && d.artist == "Band" && d.album == "LP"
+    ));
+
+    assert_eq!(
+        tray::format_tooltip(PlaybackState::Playing, Some("   ")),
+        "Clef"
+    );
+
+    let (mut p, _) = player();
+    p.tray = Some(tray::Bridge::mock());
+    p.library.tags.insert("music/a.FLAC".into(), blank.clone());
+    send(&mut p, Message::Play);
+    assert_eq!(
+        p.tray.as_ref().unwrap().tooltip_updates,
+        ["Clef \u{2014} a.FLAC"]
+    );
+
+    let (title, byline) = view::header_labels(Some(path), Some(&blank));
+    assert_eq!(title, "track.flac");
+    assert_eq!(byline, "Unknown artist");
+    let album_only = player_core::TrackMetadata {
+        artist: Some("  ".into()),
+        album: Some("  Album  ".into()),
+        ..blank.clone()
+    };
+    assert_eq!(
+        view::header_labels(Some(path), Some(&album_only)).1,
+        "Album"
+    );
+    let artist_only = player_core::TrackMetadata {
+        artist: Some("  Artist  ".into()),
+        album: Some(" ".into()),
+        ..blank.clone()
+    };
+    assert_eq!(
+        view::header_labels(Some(path), Some(&artist_only)).1,
+        "Artist"
+    );
+    assert_eq!(
+        view::header_labels(None, None),
+        (
+            std::borrow::Cow::Borrowed("Nothing playing"),
+            std::borrow::Cow::Borrowed("Double-click a track or press Enter to play"),
+        )
+    );
+
+    assert_eq!(
+        view::queue_row_labels(path, Some(&blank)),
+        (std::borrow::Cow::Borrowed("track.flac"), None)
+    );
+    assert_eq!(
+        crate::lists::track_row_labels(path, Some(&blank)),
+        (std::borrow::Cow::Borrowed("track.flac"), "—")
+    );
+
+    p.queue_open = true;
+    drop(view::view(&p));
 }

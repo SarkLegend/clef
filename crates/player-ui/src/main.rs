@@ -144,6 +144,7 @@ enum Message {
     ),
     FocusFilter,
     Filter(String),
+    SortBy(library::SortColumn),
     Select(PathBuf),
     NavigateList(TrackNav),
     OpenTrackMenu(PathBuf, Point),
@@ -298,8 +299,7 @@ fn reveal_track_in_os(path: &Path) -> Result<(), UiError> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let text = path.to_string_lossy();
-        let clean = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let clean = media::normalize_windows_path(path);
         if clean.contains('"') {
             return Err(UiError::Core(CoreError::Io {
                 path: path.to_owned(),
@@ -846,13 +846,22 @@ impl Player {
                 }
                 match result {
                     Ok((info, cover)) => {
-                        self.library.tags.insert(path.clone(), info);
-                        self.library.list_revision = self.library.list_revision.wrapping_add(1);
+                        let tags_changed = self.library.tags.get(&path) != Some(&info);
+                        if tags_changed {
+                            self.library.tags.insert(path.clone(), info);
+                            self.library.list_revision = self.library.list_revision.wrapping_add(1);
+                        }
                         self.library.covers.put(path, cover);
-                        self.sync_replay_gain();
-                        self.preload();
-                        if !self.library.filter_query.is_empty() {
-                            self.refilter();
+                        if tags_changed {
+                            self.sync_replay_gain();
+                            self.preload();
+                            if !self.library.filter_query.is_empty()
+                                || self.library.sort != library::TrackSort::Default
+                            {
+                                self.refilter();
+                            }
+                        } else if self.preload.needs_retry() {
+                            self.preload();
                         }
                     }
                     Err(error) => self.error = Some(error),
@@ -862,6 +871,12 @@ impl Player {
                 self.context_menu = None;
                 self.library.set_filter(query);
                 self.library.selected = None;
+                self.refilter();
+                return reset_scroll();
+            }
+            Message::SortBy(column) => {
+                self.context_menu = None;
+                self.library.sort = self.library.sort.toggle(column);
                 self.refilter();
                 return reset_scroll();
             }
@@ -1240,13 +1255,11 @@ impl Player {
     }
 
     fn tray_tooltip(&self) -> String {
-        let title = self.state.track.as_ref().map(|path| {
-            self.library
-                .tags
-                .get(path)
-                .and_then(|tag| tag.title.clone())
-                .unwrap_or_else(|| library::name(path))
-        });
+        let title = self
+            .state
+            .track
+            .as_deref()
+            .map(|path| library::display_title(path, self.library.tags.get(path)));
         tray::format_tooltip(self.playback, title.as_deref())
     }
 

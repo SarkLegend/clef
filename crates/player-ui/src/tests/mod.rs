@@ -215,6 +215,47 @@ pub(super) fn find_scrollables(
     probe.found
 }
 
+pub(super) fn find_text_input_bounds(
+    ui: &mut iced_runtime::user_interface::UserInterface<'_, Message, iced::Theme, iced::Renderer>,
+    renderer: &iced::Renderer,
+    target_id: &'static str,
+) -> Option<iced::Rectangle> {
+    struct TextInputProbe<'a> {
+        target: iced::widget::Id,
+        found: &'a mut Option<iced::Rectangle>,
+    }
+
+    impl iced::advanced::widget::Operation for TextInputProbe<'_> {
+        fn text_input(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            bounds: iced::Rectangle,
+            _state: &mut dyn iced::advanced::widget::operation::TextInput,
+        ) {
+            if id == Some(&self.target) {
+                *self.found = Some(bounds);
+            }
+        }
+
+        fn container(&mut self, _id: Option<&iced::widget::Id>, _bounds: iced::Rectangle) {}
+
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+    }
+
+    let mut found = None;
+    let mut probe = TextInputProbe {
+        target: iced::widget::Id::new(target_id),
+        found: &mut found,
+    };
+    ui.operate(renderer, &mut probe);
+    found
+}
+
 pub(super) fn wheel_event(delta_y: f32) -> iced::Event {
     iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
         delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: delta_y },

@@ -89,10 +89,25 @@ impl ListedTrack {
 }
 
 // Compare padded and unpadded filenames by the same numeric prefix.
-fn leading_number(name: &str) -> u32 {
+/// Extracts a leading ASCII decimal track number prefix, if present.
+#[must_use]
+pub fn leading_track_number(name: &str) -> Option<u32> {
     let name = name.trim_start();
     let digits = name.bytes().take_while(u8::is_ascii_digit).count();
-    name[..digits].parse().unwrap_or(u32::MAX)
+    if digits == 0 {
+        return None;
+    }
+    name[..digits].parse().ok()
+}
+
+fn leading_number(name: &str) -> u32 {
+    leading_track_number(name).unwrap_or(u32::MAX)
+}
+
+/// Compares two strings naturally and case-insensitively.
+#[must_use]
+pub fn compare_natural_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    natord::compare_ignore_case(a, b)
 }
 
 struct SortEntry {

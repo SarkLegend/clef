@@ -320,3 +320,398 @@ fn parses_replay_gain_tags_and_ignores_invalid_values() {
     assert_eq!(parse_peak("-1.0"), None);
     assert_eq!(parse_peak("15.0"), None);
 }
+
+#[test]
+fn embedded_cover_takes_priority_over_sidecar_image() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("track.wav");
+    write_wav(&path, 8000);
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.push_picture(
+        Picture::unchecked(b"embedded-bytes".to_vec())
+            .mime_type(MimeType::Png)
+            .pic_type(PictureType::CoverFront)
+            .build(),
+    );
+    tag.save_to_path(&path, WriteOptions::default()).unwrap();
+    fs::write(dir.path().join("cover.jpg"), b"sidecar-bytes").unwrap();
+
+    let entry = read_track(&path).unwrap();
+    assert_eq!(entry.cover_art.as_deref(), Some(&b"embedded-bytes"[..]));
+}
+
+#[test]
+fn sidecar_cover_fallback_loads_case_insensitive_candidates_in_priority_order() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("track.wav");
+    write_wav(&path, 8000);
+
+    fs::write(dir.path().join("Album.WEBP"), b"album-webp").unwrap();
+    assert_eq!(
+        read_track(&path).unwrap().cover_art.as_deref(),
+        Some(&b"album-webp"[..])
+    );
+
+    fs::write(dir.path().join("FRONT.PNG"), b"front-png").unwrap();
+    assert_eq!(
+        read_track(&path).unwrap().cover_art.as_deref(),
+        Some(&b"front-png"[..])
+    );
+
+    fs::write(dir.path().join("Folder.JPEG"), b"folder-jpeg").unwrap();
+    assert_eq!(
+        read_track(&path).unwrap().cover_art.as_deref(),
+        Some(&b"folder-jpeg"[..])
+    );
+
+    fs::write(dir.path().join("CoVeR.JpG"), b"cover-jpg").unwrap();
+    assert_eq!(
+        read_track(&path).unwrap().cover_art.as_deref(),
+        Some(&b"cover-jpg"[..])
+    );
+
+    // TrackMetadata::read must not touch cover art.
+    assert!(TrackMetadata::read(&path).unwrap().path == path);
+}
+
+#[test]
+fn oversized_embedded_falls_back_to_valid_sidecar_and_oversized_sidecar_is_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("big.wav");
+    write_wav(&path, 8000);
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.push_picture(
+        Picture::unchecked(vec![7; MAX_COVER_BYTES + 1])
+            .mime_type(MimeType::Png)
+            .pic_type(PictureType::CoverFront)
+            .build(),
+    );
+    tag.save_to_path(&path, WriteOptions::default()).unwrap();
+
+    fs::write(dir.path().join("folder.png"), b"valid-folder").unwrap();
+    assert_eq!(
+        read_track(&path).unwrap().cover_art.as_deref(),
+        Some(&b"valid-folder"[..])
+    );
+
+    // Clean directory: oversized sidecar alone returns None.
+    let dir2 = tempdir().unwrap();
+    let path2 = dir2.path().join("only_big.wav");
+    write_wav(&path2, 8000);
+    let big_cover = dir2.path().join("cover.jpg");
+    File::create(&big_cover)
+        .unwrap()
+        .set_len((MAX_COVER_BYTES + 1) as u64)
+        .unwrap();
+    assert_eq!(read_track(&path2).unwrap().cover_art, None);
+
+    // Valid lower-priority sidecar is used when higher-priority one is oversized.
+    fs::write(dir2.path().join("front.png"), b"valid-front").unwrap();
+    assert_eq!(
+        read_track(&path2).unwrap().cover_art.as_deref(),
+        Some(&b"valid-front"[..])
+    );
+
+    // Empty file and directory matching sidecar names are ignored.
+    let dir3 = tempdir().unwrap();
+    let path3 = dir3.path().join("empty_dir.wav");
+    write_wav(&path3, 8000);
+    fs::create_dir(dir3.path().join("cover.jpg")).unwrap();
+    fs::write(dir3.path().join("folder.png"), []).unwrap();
+    assert_eq!(read_track(&path3).unwrap().cover_art, None);
+}
+
+#[test]
+fn missing_sidecar_and_unrelated_images_return_none() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("plain.wav");
+    write_wav(&path, 8000);
+    fs::write(dir.path().join("notes.jpg"), b"x").unwrap();
+    fs::write(dir.path().join("back.png"), b"y").unwrap();
+    fs::write(dir.path().join("cover.txt"), b"z").unwrap();
+
+    assert_eq!(read_track(&path).unwrap().cover_art, None);
+}
+
+#[test]
+fn metadata_cache_reloads_when_sidecar_changes_with_same_track_mtime() {
+    let dir = tempdir().unwrap();
+    let track = dir.path().join("track.wav");
+    let cover = dir.path().join("cover.jpg");
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    replace_at(&track, 8000, time);
+    fs::write(&cover, b"sidecar-v1").unwrap();
+    File::options()
+        .write(true)
+        .open(&cover)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+
+    let mut cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    assert_eq!(
+        cache.get(&track).unwrap().cover_art.as_deref(),
+        Some(&b"sidecar-v1"[..])
+    );
+
+    fs::write(&cover, b"sidecar-v2-longer").unwrap();
+    File::options()
+        .write(true)
+        .open(&cover)
+        .unwrap()
+        .set_modified(time + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        cache.get(&track).unwrap().cover_art.as_deref(),
+        Some(&b"sidecar-v2-longer"[..])
+    );
+}
+
+#[test]
+fn cover_key_reports_embedded_sidecar_and_missing_and_resolve_skips_cached_sidecar() {
+    let dir = tempdir().unwrap();
+    let embedded = dir.path().join("embedded.wav");
+    write_wav(&embedded, 8000);
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.push_picture(
+        Picture::unchecked(b"emb".to_vec())
+            .mime_type(MimeType::Png)
+            .pic_type(PictureType::CoverFront)
+            .build(),
+    );
+    tag.save_to_path(&embedded, WriteOptions::default())
+        .unwrap();
+
+    let plain = dir.path().join("plain.wav");
+    write_wav(&plain, 8000);
+    assert_eq!(read_track(&plain).unwrap().cover_key, None);
+
+    let cover = dir.path().join("cover.jpg");
+    fs::write(&cover, b"sidecar-bytes").unwrap();
+    let expected_stamp = FileStamp::from_path(&cover).unwrap();
+
+    assert_eq!(
+        read_track(&embedded).unwrap().cover_key,
+        Some(CoverKey::Embedded)
+    );
+    let sidecar_track = read_track(&plain).unwrap();
+    assert_eq!(
+        sidecar_track.cover_key,
+        Some(CoverKey::Sidecar {
+            path: cover.clone(),
+            stamp: expected_stamp,
+        })
+    );
+
+    let mut cache = MetadataCache::new(NonZeroUsize::MIN);
+    let mut seen = None;
+    let miss = cache
+        .resolve_track(&plain, |path, stamp| {
+            seen = Some((path.to_owned(), stamp));
+            false
+        })
+        .unwrap();
+    assert_eq!(seen, Some((cover.clone(), expected_stamp)));
+    assert_eq!(miss.cover_art.as_deref(), Some(&b"sidecar-bytes"[..]));
+    assert_eq!(
+        miss.cover_key,
+        Some(CoverKey::Sidecar {
+            path: cover.clone(),
+            stamp: expected_stamp,
+        })
+    );
+
+    let hit = cache
+        .resolve_track(&plain, |path, stamp| {
+            path == cover && stamp == expected_stamp
+        })
+        .unwrap();
+    assert_eq!(hit.cover_art, None);
+    assert_eq!(
+        hit.cover_key,
+        Some(CoverKey::Sidecar {
+            path: cover,
+            stamp: expected_stamp,
+        })
+    );
+}
+
+#[test]
+fn negative_sidecar_cache_avoids_redundant_dir_scans_across_tracks() {
+    let dir = tempdir().unwrap();
+    let t1 = dir.path().join("t1.wav");
+    let t2 = dir.path().join("t2.wav");
+    write_wav(&t1, 8000);
+    write_wav(&t2, 8000);
+
+    let mut cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    let _ = take_sidecar_dir_scans();
+    assert_eq!(
+        cache.resolve_track(&t1, |_, _| false).unwrap().cover_key,
+        None
+    );
+    assert_eq!(take_sidecar_dir_scans(), 1);
+    assert_eq!(
+        cache.resolve_track(&t2, |_, _| false).unwrap().cover_key,
+        None
+    );
+    assert_eq!(take_sidecar_dir_scans(), 0);
+
+    let mut get_cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    let _ = take_sidecar_dir_scans();
+    assert_eq!(get_cache.get(&t1).unwrap().cover_key, None);
+    assert_eq!(take_sidecar_dir_scans(), 1);
+    assert_eq!(get_cache.get(&t2).unwrap().cover_key, None);
+    assert_eq!(take_sidecar_dir_scans(), 0);
+}
+
+#[test]
+fn adding_sidecar_with_bumped_dir_mtime_invalidates_negative_cache() {
+    let dir = tempdir().unwrap();
+    let t1 = dir.path().join("t1.wav");
+    let t2 = dir.path().join("t2.wav");
+    write_wav(&t1, 8000);
+    write_wav(&t2, 8000);
+
+    let mut cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    assert_eq!(
+        cache.resolve_track(&t1, |_, _| false).unwrap().cover_key,
+        None
+    );
+    // Backdate the cached directory mtime deterministically so adding the file
+    // always simulates a bumped directory modification timestamp on Windows.
+    cache.sidecar_dir.as_mut().unwrap().modified -= Duration::from_secs(2);
+    let cover = dir.path().join("cover.jpg");
+    fs::write(&cover, b"added-cover").unwrap();
+    let expected_stamp = FileStamp::from_path(&cover).unwrap();
+
+    let found = cache.resolve_track(&t2, |_, _| false).unwrap();
+    assert_eq!(found.cover_art.as_deref(), Some(&b"added-cover"[..]));
+    assert_eq!(
+        found.cover_key,
+        Some(CoverKey::Sidecar {
+            path: cover.clone(),
+            stamp: expected_stamp,
+        })
+    );
+
+    let dir2 = tempdir().unwrap();
+    let g1 = dir2.path().join("g1.wav");
+    let g2 = dir2.path().join("g2.wav");
+    write_wav(&g1, 8000);
+    write_wav(&g2, 8000);
+    let mut get_cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    assert_eq!(get_cache.get(&g1).unwrap().cover_key, None);
+    get_cache.sidecar_dir.as_mut().unwrap().modified -= Duration::from_secs(2);
+    let cover2 = dir2.path().join("cover.jpg");
+    fs::write(&cover2, b"added-get-cover").unwrap();
+    let expected_stamp2 = FileStamp::from_path(&cover2).unwrap();
+    let found2 = get_cache.get(&g2).unwrap();
+    assert_eq!(found2.cover_art.as_deref(), Some(&b"added-get-cover"[..]));
+    assert_eq!(
+        found2.cover_key,
+        Some(CoverKey::Sidecar {
+            path: cover2,
+            stamp: expected_stamp2,
+        })
+    );
+}
+
+#[test]
+fn stale_or_deleted_cached_sidecar_falls_back_to_next_valid_candidate() {
+    let dir = tempdir().unwrap();
+    let t1 = dir.path().join("t1.wav");
+    let t2 = dir.path().join("t2.wav");
+    let t3 = dir.path().join("t3.wav");
+    write_wav(&t1, 8000);
+    write_wav(&t2, 8000);
+    write_wav(&t3, 8000);
+
+    let cover = dir.path().join("cover.jpg");
+    let front = dir.path().join("front.png");
+    let album = dir.path().join("album.webp");
+    fs::write(&cover, b"first").unwrap();
+    fs::write(&front, b"second").unwrap();
+    fs::write(&album, b"third").unwrap();
+
+    let mut cache = MetadataCache::new(NonZeroUsize::new(4).unwrap());
+    assert_eq!(
+        cache
+            .resolve_track(&t1, |_, _| false)
+            .unwrap()
+            .cover_art
+            .as_deref(),
+        Some(&b"first"[..])
+    );
+
+    fs::remove_file(&cover).unwrap();
+    assert_eq!(
+        cache
+            .resolve_track(&t2, |_, _| false)
+            .unwrap()
+            .cover_art
+            .as_deref(),
+        Some(&b"second"[..])
+    );
+
+    File::options()
+        .write(true)
+        .open(&front)
+        .unwrap()
+        .set_len((MAX_COVER_BYTES + 1) as u64)
+        .unwrap();
+    assert_eq!(
+        cache
+            .resolve_track(&t3, |_, _| false)
+            .unwrap()
+            .cover_art
+            .as_deref(),
+        Some(&b"third"[..])
+    );
+}
+
+#[test]
+fn empty_and_whitespace_tags_fall_back_to_secondary_tag_or_none() {
+    use lofty::tag::{ItemKey, ItemValue, TagItem};
+
+    let dir = tempdir().unwrap();
+    let fallback = dir.path().join("fallback.wav");
+    write_wav(&fallback, 8000);
+    let mut info = Tag::new(TagType::RiffInfo);
+    info.set_title("  Real Title  ".into());
+    info.set_artist("Real Artist".into());
+    info.set_album("  Real Album  ".into());
+    info.save_to_path(&fallback, WriteOptions::default())
+        .unwrap();
+
+    let mut id3 = Tag::new(TagType::Id3v2);
+    id3.insert(TagItem::new(
+        ItemKey::TrackTitle,
+        ItemValue::Text(String::new()),
+    ));
+    id3.set_artist(" \t ".into());
+    id3.set_album("   ".into());
+    id3.save_to_path(&fallback, WriteOptions::default())
+        .unwrap();
+
+    let entry = read_track(&fallback).unwrap();
+    assert_eq!(entry.metadata.title.as_deref(), Some("Real Title"));
+    assert_eq!(entry.metadata.artist.as_deref(), Some("Real Artist"));
+    assert_eq!(entry.metadata.album.as_deref(), Some("Real Album"));
+    assert_eq!(TrackMetadata::read(&fallback).unwrap(), entry.metadata);
+
+    let blank_only = dir.path().join("blank_only.wav");
+    write_wav(&blank_only, 8000);
+    let mut blank = Tag::new(TagType::Id3v2);
+    blank.set_title("   ".into());
+    blank.set_artist("\t\n".into());
+    blank.set_album(" ".into());
+    blank
+        .save_to_path(&blank_only, WriteOptions::default())
+        .unwrap();
+
+    let entry = read_track(&blank_only).unwrap();
+    assert_eq!(entry.metadata.title, None);
+    assert_eq!(entry.metadata.artist, None);
+    assert_eq!(entry.metadata.album, None);
+}

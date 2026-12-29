@@ -302,6 +302,12 @@ fn enqueue_next_plays_before_regular_order_and_resumes_cleanly() {
     assert_eq!(queue.peek_next(), Some(Path::new("z")));
     assert_eq!(queue.next_track(), Some(Path::new("z")));
     assert_eq!(queue.current(), Some(Path::new("z")));
+    assert_eq!(queue.peek_next(), Some(Path::new("z")));
+    assert_eq!(queue.next_track(), Some(Path::new("z")));
+    assert_eq!(queue.peek_previous(), Some(Path::new("z")));
+    assert_eq!(queue.prev_track(), Some(Path::new("z")));
+    assert_eq!(queue.current(), Some(Path::new("z")));
+    queue.set_repeat(RepeatMode::Off);
     assert_eq!(queue.prev_track(), Some(Path::new("b")));
     assert_eq!(queue.current(), Some(Path::new("b")));
 }
@@ -390,4 +396,221 @@ fn remove_reorder_and_clear_upcoming_keep_queue_and_replace_range_safe() {
     // Selecting restores the full underlying list.
     assert_eq!(queue.select(0), Some(Path::new("d")));
     assert_eq!(queue.upcoming_len(), 3);
+}
+
+#[test]
+fn prev_track_after_play_next_returns_to_underlying_position() {
+    // Index 0 with RepeatMode::Off returns to index 0, then stops.
+    let mut q = queue();
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), Some(Path::new("a")));
+    assert_eq!(q.prev_track(), Some(Path::new("a")));
+    assert_eq!(q.current(), Some(Path::new("a")));
+    assert_eq!(q.current_index(), Some(0));
+    assert_eq!(q.peek_next(), Some(Path::new("b")));
+    assert_eq!(q.peek_previous(), None);
+    assert_eq!(q.prev_track(), None);
+    assert_eq!(q.current(), Some(Path::new("a")));
+
+    // Index 0 with RepeatMode::All returns to index 0 before wrapping to end.
+    let mut q = queue();
+    q.set_repeat(RepeatMode::All);
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), Some(Path::new("a")));
+    assert_eq!(q.prev_track(), Some(Path::new("a")));
+    assert_eq!(q.current(), Some(Path::new("a")));
+    assert_eq!(q.peek_previous(), Some(Path::new("c")));
+    assert_eq!(q.prev_track(), Some(Path::new("c")));
+    assert_eq!(q.current(), Some(Path::new("c")));
+
+    // Middle index with RepeatMode::Off and RepeatMode::All restores position without decrementing.
+    for mode in [RepeatMode::Off, RepeatMode::All] {
+        let mut q = queue();
+        q.set_repeat(mode);
+        q.select(1);
+        q.enqueue_next("x".into());
+        assert_eq!(q.next_track(), Some(Path::new("x")));
+        assert_eq!(q.peek_previous(), Some(Path::new("b")));
+        assert_eq!(q.prev_track(), Some(Path::new("b")));
+        assert_eq!(q.current(), Some(Path::new("b")));
+        assert_eq!(q.current_index(), Some(1));
+        assert_eq!(q.peek_previous(), Some(Path::new("a")));
+        assert_eq!(q.prev_track(), Some(Path::new("a")));
+        assert_eq!(q.current_index(), Some(0));
+    }
+
+    // Repeated Play Next items preserve remaining up_next when going back.
+    let mut q = queue();
+    q.select(1);
+    q.enqueue_next("x".into());
+    q.enqueue_next("y".into());
+    assert_eq!(q.next_track(), Some(Path::new("y")));
+    assert_eq!(q.peek_previous(), Some(Path::new("b")));
+    assert_eq!(q.prev_track(), Some(Path::new("b")));
+    assert_eq!(q.peek_next(), Some(Path::new("x")));
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), Some(Path::new("b")));
+    assert_eq!(q.prev_track(), Some(Path::new("b")));
+    assert_eq!(q.peek_next(), Some(Path::new("c")));
+
+    // Filtered-out current track (position == None) keeps current_override on None prev_track.
+    let mut q = QueueManager::with_current(vec!["b".into(), "c".into()], Some(Path::new("a")));
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), None);
+    assert_eq!(q.prev_track(), None);
+    assert_eq!(q.current(), Some(Path::new("x")));
+}
+
+#[test]
+fn upcoming_iter_matches_upcoming_take_across_modes_and_limits() {
+    let assert_matches = |q: &QueueManager, limits: &[usize]| {
+        for &limit in limits {
+            let from_iter: Vec<UpcomingTrack> = q
+                .upcoming_iter(limit)
+                .map(|(path, kind)| UpcomingTrack {
+                    path: path.to_owned(),
+                    kind,
+                })
+                .collect();
+            assert_eq!(from_iter, q.upcoming_take(limit), "limit={limit}");
+        }
+    };
+
+    let empty = QueueManager::new(Vec::new());
+    assert_matches(&empty, &[0, 5]);
+
+    let mut q = QueueManager::new(["a", "b", "c", "d"].map(PathBuf::from).into());
+    q.enqueue_next("x".into());
+    q.enqueue_next("y".into());
+    assert_matches(&q, &[0, 1, 2, 3, 5, 10]);
+
+    q.set_shuffle(true);
+    assert_matches(&q, &[0, 1, 2, 3, 4, 5, 6]);
+
+    let mut hidden = QueueManager::with_current(
+        ["a", "b", "c"].map(PathBuf::from).into(),
+        Some(Path::new("missing")),
+    );
+    hidden.enqueue_next("n".into());
+    assert_matches(&hidden, &[0, 1, 2, 4, 10]);
+
+    assert_eq!(q.remove_upcoming(0), Some("y".into()));
+    assert_matches(&q, &[0, 1, 2, 5]);
+    assert!(q.move_upcoming(2, 0));
+    assert_matches(&q, &[0, 1, 2, 5]);
+    assert!(q.clear_upcoming());
+    assert_matches(&q, &[0, 1, 5]);
+}
+
+#[test]
+fn reordering_duplicate_playlist_paths_preserves_shuffle_and_custom_order() {
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let playback = |q: &QueueManager| {
+        q.order
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|&i| q.tracks[i].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Shuffle history.
+    let mut queue = QueueManager::new(paths(&["a", "b", "a", "c"]));
+    queue.set_shuffle(true);
+    queue.select(2);
+    queue.next_track();
+    let (before, position) = (playback(&queue), queue.position);
+    let current = queue.current().unwrap().to_owned();
+    let next = queue.peek_next().map(Path::to_owned);
+    let old_index = queue.current_index().unwrap();
+    assert!(queue.replace_range(0..4, paths(&["c", "a", "b", "a"]), Some(&current)));
+    assert_eq!(playback(&queue), before);
+    assert_eq!(queue.position, position);
+    assert_eq!(queue.current(), Some(current.as_path()));
+    assert_eq!(queue.peek_next(), next.as_deref());
+    assert_eq!(queue.current_index(), Some([1, 2, 3, 0][old_index]));
+
+    // Custom Queue Drawer order without shuffle.
+    let mut queue = QueueManager::new(paths(&["a", "b", "a", "c"]));
+    queue.select(0);
+    assert!(queue.move_upcoming(2, 0)); // order [0, 3, 1, 2]
+    assert!(queue.replace_range(0..4, paths(&["a", "a", "b", "c"]), Some(Path::new("a"))));
+    assert_eq!(queue.order, Some(vec![0, 3, 2, 1]));
+    assert_eq!(queue.current_index(), Some(0));
+    assert_eq!(queue.peek_next(), Some(Path::new("c")));
+    assert_eq!(
+        queue
+            .upcoming_iter(10)
+            .map(|(p, _)| p.to_owned())
+            .collect::<Vec<_>>(),
+        paths(&["c", "b", "a"])
+    );
+}
+
+#[test]
+fn repeat_one_honors_active_play_next_override() {
+    // position == Some(1), up_next empty.
+    let mut q = queue();
+    q.select(1);
+    q.set_repeat(RepeatMode::One);
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_next(), Some(Path::new("x")));
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), Some(Path::new("x")));
+    assert_eq!(q.prev_track(), Some(Path::new("x")));
+    assert_eq!(q.current(), Some(Path::new("x")));
+    assert_eq!(q.current_index(), Some(1));
+
+    // Switching back to Off/All restores M21 override behavior.
+    q.set_repeat(RepeatMode::Off);
+    assert_eq!(q.peek_previous(), Some(Path::new("b")));
+    assert_eq!(q.peek_next(), Some(Path::new("c")));
+    assert_eq!(q.prev_track(), Some(Path::new("b")));
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    q.set_repeat(RepeatMode::All);
+    assert_eq!(q.peek_previous(), Some(Path::new("b")));
+    assert_eq!(q.next_track(), Some(Path::new("c")));
+
+    // position == Some(1), up_next non-empty: prev repeats current override without
+    // touching up_next; next advances into up_next and then repeats the new override.
+    let mut q = queue();
+    q.select(1);
+    q.set_repeat(RepeatMode::One);
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    q.enqueue_next("y".into());
+    assert_eq!(q.peek_previous(), Some(Path::new("x")));
+    assert_eq!(q.prev_track(), Some(Path::new("x")));
+    assert_eq!(q.up_next_len(), 1);
+    assert_eq!(q.peek_next(), Some(Path::new("y")));
+    assert_eq!(q.next_track(), Some(Path::new("y")));
+    assert_eq!(q.peek_next(), Some(Path::new("y")));
+    assert_eq!(q.next_track(), Some(Path::new("y")));
+    assert_eq!(q.peek_previous(), Some(Path::new("y")));
+    assert_eq!(q.prev_track(), Some(Path::new("y")));
+
+    // position == None (filtered-out current track), up_next empty and non-empty.
+    let mut q = QueueManager::with_current(vec!["b".into(), "c".into()], Some(Path::new("a")));
+    q.set_repeat(RepeatMode::One);
+    q.enqueue_next("x".into());
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_next(), Some(Path::new("x")));
+    assert_eq!(q.next_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_previous(), Some(Path::new("x")));
+    assert_eq!(q.prev_track(), Some(Path::new("x")));
+    assert_eq!(q.current(), Some(Path::new("x")));
+    assert_eq!(q.current_index(), None);
+
+    q.enqueue_next("y".into());
+    assert_eq!(q.peek_previous(), Some(Path::new("x")));
+    assert_eq!(q.prev_track(), Some(Path::new("x")));
+    assert_eq!(q.peek_next(), Some(Path::new("y")));
+    assert_eq!(q.next_track(), Some(Path::new("y")));
+    assert_eq!(q.peek_next(), Some(Path::new("y")));
+    assert_eq!(q.prev_track(), Some(Path::new("y")));
 }

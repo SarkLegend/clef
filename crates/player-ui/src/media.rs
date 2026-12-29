@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Duration,
@@ -12,7 +12,11 @@ use souvlaki::{
     SeekDirection,
 };
 
-use crate::{Message, TITLE, library::name_cow, worker};
+use crate::{
+    Message, TITLE,
+    library::{display_title, non_empty},
+    worker,
+};
 
 pub fn window_handle(window: &dyn window::Window) -> Message {
     #[cfg(windows)]
@@ -102,16 +106,23 @@ struct Status {
     shuffle: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverFileState {
+    Absent,
+    Published,
+    PendingDelete,
+}
+
 pub(crate) struct CoverTempFile {
     path: PathBuf,
-    exists: bool,
+    state: CoverFileState,
 }
 
 impl CoverTempFile {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            exists: false,
+            state: CoverFileState::Absent,
         }
     }
 
@@ -121,19 +132,28 @@ impl CoverTempFile {
 
     pub(crate) fn write(&mut self, bytes: &[u8]) {
         if fs::write(&self.path, bytes).is_ok() {
-            self.exists = true;
+            self.state = CoverFileState::Published;
+        } else {
+            // Never keep publishing the previous track's artwork after a failed rewrite.
+            self.clear();
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.exists {
-            let _ = fs::remove_file(&self.path);
-            self.exists = false;
+        match self.state {
+            CoverFileState::Absent => {}
+            CoverFileState::Published | CoverFileState::PendingDelete => {
+                self.state = match fs::remove_file(&self.path) {
+                    Ok(()) => CoverFileState::Absent,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => CoverFileState::Absent,
+                    Err(_) => CoverFileState::PendingDelete,
+                };
+            }
         }
     }
 
     pub(crate) fn active_url(&self) -> Option<String> {
-        self.exists.then(|| cover_file_url(&self.path))
+        (self.state == CoverFileState::Published).then(|| cover_file_url(&self.path))
     }
 }
 
@@ -143,25 +163,124 @@ impl Drop for CoverTempFile {
     }
 }
 
+/// Converts a path to the raw Win32 form that Explorer and `StorageFile` accept.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_path(path: &Path) -> String {
+    let mut out = String::new();
+    push_normalized_windows_path(path, &mut out);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn push_normalized_windows_path(path: &Path, out: &mut String) {
+    use std::borrow::Cow;
+
+    let raw = path.to_string_lossy();
+    let replaced: Cow<'_, str> = if raw.contains('/') {
+        Cow::Owned(raw.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(raw.as_ref())
+    };
+    let (is_unc, rest) = if let Some(after) = replaced.strip_prefix(r"\\?\") {
+        if after
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            (true, &after[4..])
+        } else {
+            (false, after)
+        }
+    } else if let Some(after) = replaced.strip_prefix(r"\\") {
+        (true, after)
+    } else {
+        (false, replaced.as_ref())
+    };
+
+    let (drive, tail, rooted) = if !is_unc {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let after_drive = &rest[2..];
+            let has_root = after_drive.starts_with('\\');
+            (Some(&rest[..2]), after_drive, has_root)
+        } else {
+            (None, rest, rest.starts_with('\\'))
+        }
+    } else {
+        (None, rest, false)
+    };
+
+    let protected = if is_unc { 2 } else { 0 };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in tail.split('\\') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if parts.len() > protected {
+                parts.pop();
+            } else if !is_unc && drive.is_none() && !rooted {
+                parts.push(segment);
+            }
+            continue;
+        }
+        parts.push(segment);
+    }
+
+    out.reserve(replaced.len() + 2);
+    if is_unc {
+        out.push_str(r"\\");
+    } else if let Some(drive) = drive {
+        out.push_str(drive);
+        if rooted {
+            out.push('\\');
+        }
+    } else if rooted {
+        out.push('\\');
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_cover_url(path: &Path) -> String {
+    // souvlaki 0.9.3 on Windows strips `file://` and calls
+    // `StorageFile::GetFileFromPathAsync` directly, which requires a raw Win32
+    // backslash path without `\\?\`, `/`, duplicate separators, `.`, `..`, or
+    // percent-encoding.
+    let mut out = String::from("file://");
+    push_normalized_windows_path(path, &mut out);
+    out
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn unix_cover_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity("file://".len() + raw.len());
+    out.push_str("file://");
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) fn cover_file_url(path: &Path) -> String {
     #[cfg(windows)]
     {
-        format!("file://{}", path.display())
+        windows_cover_url(path)
     }
     #[cfg(not(windows))]
     {
-        let raw = path.to_string_lossy();
-        let mut out = String::with_capacity("file://".len() + raw.len());
-        out.push_str("file://");
-        for byte in raw.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-                out.push(char::from(byte));
-            } else {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-        out
+        unix_cover_url(path)
     }
 }
 
@@ -201,11 +320,9 @@ pub(crate) fn diff_details(
             MetadataUpdate::Unchanged
         };
     };
-    let title = tags
-        .and_then(|m| m.title.as_deref())
-        .map_or_else(|| name_cow(path), std::borrow::Cow::Borrowed);
-    let artist = tags.and_then(|m| m.artist.as_deref()).unwrap_or("");
-    let album = tags.and_then(|m| m.album.as_deref()).unwrap_or("");
+    let title = display_title(path, tags);
+    let artist = non_empty(tags.and_then(|m| m.artist.as_deref())).unwrap_or("");
+    let album = non_empty(tags.and_then(|m| m.album.as_deref())).unwrap_or("");
 
     if let Some(prev) = last.as_ref()
         && prev.title == title.as_ref()

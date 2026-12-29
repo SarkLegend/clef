@@ -14,10 +14,10 @@ pub use formats::{
     AudioFormat, BROWSABLE_EXTENSIONS, PLAYABLE_EXTENSIONS, format_label, is_browsable_path,
     is_opus_path, is_playable_path,
 };
-pub use metadata::{CachedTrack, MetadataCache};
+pub use metadata::{CachedTrack, CoverKey, MetadataCache};
 pub use playlist::{Playlist, PlaylistPathMode, is_playlist_path};
 pub use queue::{QueueEntryKind, QueueManager, UpcomingTrack};
-pub use scanner::{Folder, FolderScanner, ListedTrack};
+pub use scanner::{Folder, FolderScanner, ListedTrack, compare_natural_ci, leading_track_number};
 pub use state::app_data_dir;
 pub use tag_cache::{FileStamp, TagCache};
 

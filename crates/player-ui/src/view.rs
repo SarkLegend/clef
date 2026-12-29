@@ -20,7 +20,7 @@ use crate::{
         ADD, DISMISS, DOWN, EQ, MUTE, NEXT, ONE, PAUSE, PLAY, PREV, QUEUE, REPEAT, SHUFFLE, UP,
         VOLUME, icon, logo, record,
     },
-    library::name_cow,
+    library::{SortColumn, SortDirection, display_title, name_cow, non_empty},
     lists,
 };
 
@@ -58,21 +58,21 @@ const PERCENT_LABELS: [&str; 101] = [
     "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
 ];
 #[cfg(target_os = "macos")]
-const HINT_OPEN: &str = "Cmd + O";
+const HINT_OPEN: &str = "Cmd+O";
 #[cfg(not(target_os = "macos"))]
-const HINT_OPEN: &str = "Ctrl + O";
+const HINT_OPEN: &str = "Ctrl+O";
 #[cfg(target_os = "macos")]
-const HINT_FILTER: &str = "Cmd + F";
+const HINT_FILTER: &str = "Cmd+F";
 #[cfg(not(target_os = "macos"))]
-const HINT_FILTER: &str = "Ctrl + F";
+const HINT_FILTER: &str = "Ctrl+F";
 #[cfg(target_os = "macos")]
-const HINT_EQ: &str = "Cmd + E";
+const HINT_EQ: &str = "Cmd+E";
 #[cfg(not(target_os = "macos"))]
-const HINT_EQ: &str = "Ctrl + E";
+const HINT_EQ: &str = "Ctrl+E";
 #[cfg(target_os = "macos")]
-const HINT_QUEUE: &str = "Cmd + U";
+const HINT_QUEUE: &str = "Cmd+U";
 #[cfg(not(target_os = "macos"))]
-const HINT_QUEUE: &str = "Ctrl + U";
+const HINT_QUEUE: &str = "Ctrl+U";
 const QUEUE_DRAWER_LIMIT: usize = 100;
 
 type Item<'a> = Element<'a, Message>;
@@ -198,7 +198,7 @@ fn sidebar(player: &Player) -> Item<'_> {
         .id(FILTER)
         .on_input(Message::Filter)
         .on_submit(Message::Activate)
-        .padding([10, 12])
+        .padding([8, 12])
         .size(14)
         .style(|theme, status| {
             let mut style = text_input::default(theme, status);
@@ -224,35 +224,46 @@ fn sidebar(player: &Player) -> Item<'_> {
             false,
         ));
     }
-    let hint = |label: &'static str, key: &'static str| {
+    let hint_pair = |key: &'static str, label: &'static str| {
         row![
-            text(label).width(Fill).size(12).color(MUTED),
-            text(key).size(12).color(MUTED)
+            text(key).size(11).font(STRONG).color(MUTED),
+            text(label).size(11).color(DIM),
         ]
+        .spacing(4)
     };
+    let hints = column![
+        row![
+            hint_pair(HINT_OPEN, "Open"),
+            Space::new().width(Fill),
+            hint_pair(HINT_FILTER, "Filter"),
+        ],
+        row![
+            hint_pair(HINT_EQ, "EQ"),
+            Space::new().width(Fill),
+            hint_pair(HINT_QUEUE, "Queue"),
+        ],
+    ]
+    .spacing(4);
     let playlist_actions = row![
         button(container(text("Load M3U").size(12).font(STRONG)).center_x(Fill))
             .width(Fill)
-            .padding([6, 8])
+            .padding([5, 8])
             .style(control(false, false))
             .on_press(Message::OpenPlaylist),
         button(container(text("Save M3U").size(12).font(STRONG)).center_x(Fill))
             .width(Fill)
-            .padding([6, 8])
+            .padding([5, 8])
             .style(control(false, false))
             .on_press_maybe((!player.library.rows.is_empty()).then_some(Message::SavePlaylist)),
     ]
     .spacing(6);
+    let actions = column![open_folder(), playlist_actions, filter].spacing(8);
     container(
         column![
             row![logo(28), text(TITLE).font(STRONG).size(21)]
                 .spacing(10)
                 .align_y(Center),
-            Space::new().height(2),
-            open_folder(),
-            playlist_actions,
-            filter,
-            Space::new().height(7),
+            actions,
             text(if player.library.scanning {
                 "SCANNING…"
             } else {
@@ -263,15 +274,12 @@ fn sidebar(player: &Player) -> Item<'_> {
             .color(MUTED),
             folders,
             divider(),
-            hint("Open folder", HINT_OPEN),
-            hint("Filter tracks", HINT_FILTER),
-            hint("Equalizer", HINT_EQ),
-            hint("Queue", HINT_QUEUE),
+            hints,
         ]
-        .spacing(12),
+        .spacing(8),
     )
     .width(230)
-    .padding([22, 16])
+    .padding([14, 16])
     .height(Fill)
     .style(|_| surface(PANEL, 0.0))
     .into()
@@ -317,31 +325,7 @@ fn header(player: &Player) -> Item<'_> {
     } else {
         art
     };
-    let title: Cow<'_, str> = tags.and_then(|tag| tag.title.as_deref()).map_or_else(
-        || path.map_or(Cow::Borrowed("Nothing playing"), |p| name_cow(p)),
-        Cow::Borrowed,
-    );
-    let byline: Cow<'_, str> = match tags.and_then(|tag| match (&tag.artist, &tag.album) {
-        (Some(artist), Some(album)) => {
-            let mut s = String::with_capacity(artist.len() + 7 + album.len());
-            s.push_str(artist);
-            s.push_str("   /   ");
-            s.push_str(album);
-            Some(Cow::Owned(s))
-        }
-        (Some(artist), None) => Some(Cow::Borrowed(artist.as_str())),
-        (None, Some(album)) => Some(Cow::Borrowed(album.as_str())),
-        (None, None) => None,
-    }) {
-        Some(text) if !text.is_empty() => text,
-        _ => {
-            if path.is_none() {
-                Cow::Borrowed("Double-click a track or press Enter to play")
-            } else {
-                Cow::Borrowed("Unknown artist")
-            }
-        }
-    };
+    let (title, byline) = header_labels(path.map(AsRef::as_ref), tags);
     let label = match player.playback {
         PlaybackState::Paused => "PAUSED",
         PlaybackState::Stopped if path.is_some() => "READY",
@@ -395,6 +379,53 @@ pub(crate) fn time(duration: Duration) -> String {
     buf
 }
 
+fn header_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if over { Some(RAISED.into()) } else { None },
+            border: border::rounded(4),
+            text_color: if active {
+                MINT
+            } else if over {
+                TEXT
+            } else {
+                MUTED
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn sort_header(
+    label: &'static str,
+    column: SortColumn,
+    width: Length,
+    align_right: bool,
+    direction: Option<SortDirection>,
+) -> Item<'static> {
+    let active = direction.is_some();
+    let text_color = if active { MINT } else { MUTED };
+    let mut content = row![].spacing(4).align_y(Center);
+    if align_right {
+        content = content.push(Space::new().width(Fill));
+    }
+    content = content.push(text(label).font(STRONG).size(11).color(text_color));
+    if let Some(dir) = direction {
+        let arrow = match dir {
+            SortDirection::Ascending => &UP,
+            SortDirection::Descending => &DOWN,
+        };
+        content = content.push(icon(arrow, 10, MINT));
+    }
+    button(content)
+        .width(width)
+        .padding(0)
+        .style(header_button(active))
+        .on_press(Message::SortBy(column))
+        .into()
+}
+
 fn tracks<'a>(player: &'a Player, folder: &'a Path) -> Item<'a> {
     let count = player.library.rows.len();
     let caption: Cow<'_, str> = if player.library.row_count_caption.0 == count {
@@ -410,16 +441,47 @@ fn tracks<'a>(player: &'a Player, folder: &'a Path) -> Item<'a> {
     ]
     .align_y(Center)
     .spacing(12);
-    let label = |title| text(title).font(STRONG).color(MUTED).size(11);
+    let sort = player.library.sort;
     let fields = row![
-        label("#").width(30),
-        label("TITLE").width(iced::FillPortion(3)),
-        label("ARTIST").width(iced::FillPortion(2)),
-        label("FORMAT").width(64),
-        label("TIME").width(58).align_x(Right)
+        sort_header(
+            "#",
+            SortColumn::TrackNumber,
+            Length::Fixed(30.0),
+            false,
+            sort.direction_for(SortColumn::TrackNumber),
+        ),
+        sort_header(
+            "TITLE",
+            SortColumn::Title,
+            iced::FillPortion(3),
+            false,
+            sort.direction_for(SortColumn::Title),
+        ),
+        sort_header(
+            "ARTIST",
+            SortColumn::Artist,
+            iced::FillPortion(2),
+            false,
+            sort.direction_for(SortColumn::Artist),
+        ),
+        sort_header(
+            "FORMAT",
+            SortColumn::Format,
+            Length::Fixed(64.0),
+            false,
+            sort.direction_for(SortColumn::Format),
+        ),
+        sort_header(
+            "TIME",
+            SortColumn::Duration,
+            Length::Fixed(58.0),
+            true,
+            sort.direction_for(SortColumn::Duration),
+        ),
     ]
     .padding([0, 12])
-    .spacing(10);
+    .spacing(10)
+    .align_y(Center);
     let body: Item<'a> = if count == 0 {
         let hint = if player.library.active_playlist.is_some() {
             if player.library.tracks.is_empty() {
@@ -965,20 +1027,16 @@ fn queue_drawer(player: &Player) -> Item<'_> {
             .padding(12)
             .into()
     } else {
-        let items = player.queue.upcoming_take(QUEUE_DRAWER_LIMIT);
         let mut list = column![].spacing(4);
-        for (idx, entry) in items.into_iter().enumerate() {
-            let tag = player.library.tags.get(&entry.path);
-            let title: Cow<'_, str> = tag.and_then(|meta| meta.title.as_deref()).map_or_else(
-                || name_cow(&entry.path).into_owned().into(),
-                |s| s.to_owned().into(),
-            );
+        for (idx, (path, kind)) in player.queue.upcoming_iter(QUEUE_DRAWER_LIMIT).enumerate() {
+            let tag = player.library.tags.get(path);
+            let (title, artist) = queue_row_labels(path, tag);
             let mut label_col = column![line(title, 13, TEXT, STRONG, Fill)].spacing(1);
-            if let Some(artist) = tag.and_then(|meta| meta.artist.as_deref()) {
-                label_col = label_col.push(line(artist.to_owned(), 11, MUTED, Font::DEFAULT, Fill));
+            if let Some(artist) = artist {
+                label_col = label_col.push(line(artist, 11, MUTED, Font::DEFAULT, Fill));
             }
             let mut title_row = row![].spacing(6).align_y(Center).width(Fill);
-            if entry.kind == QueueEntryKind::UpNext {
+            if kind == QueueEntryKind::UpNext {
                 title_row = title_row.push(badge("NEXT", true));
             }
             title_row = title_row.push(label_col);
@@ -1028,6 +1086,45 @@ fn queue_drawer(player: &Player) -> Item<'_> {
         .padding([18, 14])
         .style(|_| surface(PANEL, 0.0))
         .into()
+}
+
+pub(crate) fn header_labels<'a>(
+    path: Option<&'a Path>,
+    tags: Option<&'a player_core::TrackMetadata>,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    let title = path.map_or(Cow::Borrowed("Nothing playing"), |p| display_title(p, tags));
+    let byline = match (
+        non_empty(tags.and_then(|tag| tag.artist.as_deref())),
+        non_empty(tags.and_then(|tag| tag.album.as_deref())),
+    ) {
+        (Some(artist), Some(album)) => {
+            let mut s = String::with_capacity(artist.len() + 7 + album.len());
+            s.push_str(artist);
+            s.push_str("   /   ");
+            s.push_str(album);
+            Cow::Owned(s)
+        }
+        (Some(artist), None) => Cow::Borrowed(artist),
+        (None, Some(album)) => Cow::Borrowed(album),
+        (None, None) => {
+            if path.is_none() {
+                Cow::Borrowed("Double-click a track or press Enter to play")
+            } else {
+                Cow::Borrowed("Unknown artist")
+            }
+        }
+    };
+    (title, byline)
+}
+
+pub(crate) fn queue_row_labels<'a>(
+    path: &'a Path,
+    tag: Option<&'a player_core::TrackMetadata>,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    (
+        display_title(path, tag),
+        non_empty(tag.and_then(|meta| meta.artist.as_deref())),
+    )
 }
 
 pub fn view(player: &Player) -> Item<'_> {

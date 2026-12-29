@@ -44,7 +44,7 @@ const KNOWN_FLAGS: u16 = FLAG_TITLE
     | FLAG_RG_ALBUM_PEAK;
 
 /// Modification time and file size used to validate cached track metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     pub mtime_secs: u64,
     pub mtime_nanos: u32,

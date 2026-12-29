@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cell::RefCell, fmt::Write as _, num::NonZeroUsize, path::Path};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    fmt::Write as _,
+    num::NonZeroUsize,
+    path::Path,
+};
 
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
@@ -20,7 +26,7 @@ use player_core::{ListedTrack, format_label, is_playable_path};
 
 use crate::{
     Message, Player, icons,
-    library::name_cow,
+    library::{display_title, non_empty},
     view::{DIM, MINT, MUTED, RAISED, STRONG, TEXT, TINT, write_time},
 };
 
@@ -270,6 +276,7 @@ impl<P> TrackRowCache<P> {
 struct TrackListState<P> {
     previous_click: Option<Click>,
     last_row: Option<usize>,
+    hovered: Cell<Option<usize>>,
     menu_hover: Option<usize>,
     cache: RefCell<TrackRowCache<P>>,
 }
@@ -279,6 +286,7 @@ impl<P> Default for TrackListState<P> {
         Self {
             previous_click: None,
             last_row: None,
+            hovered: Cell::new(None),
             menu_hover: None,
             cache: RefCell::new(TrackRowCache::new()),
         }
@@ -337,6 +345,34 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let bounds = layout.bounds();
+        let rows = &self.player.library.rows;
+        let state = tree
+            .state
+            .downcast_mut::<TrackListState<Renderer::Paragraph>>();
+        match event {
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let next_hover = if self.player.context_menu.is_some() {
+                    None
+                } else {
+                    cursor
+                        .position_over(*viewport)
+                        .and_then(|pos| row_at(pos, &bounds, ROW, rows.len()))
+                };
+                if state.hovered.get() != next_hover {
+                    state.hovered.set(next_hover);
+                    shell.request_redraw();
+                }
+                return;
+            }
+            iced::Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hovered.take().is_some() {
+                    shell.request_redraw();
+                }
+                return;
+            }
+            _ => {}
+        }
         if shell.is_event_captured() {
             return;
         }
@@ -355,19 +391,15 @@ where
         let Some(pos) = cursor.position_over(*viewport) else {
             return;
         };
-        let bounds = layout.bounds();
-        let rows = &self.player.library.rows;
         let Some(row) = row_at(pos, &bounds, ROW, rows.len()) else {
             return;
         };
         let Some(entry) = self.player.library.tracks.get(rows[row]) else {
             return;
         };
-        let state = tree
-            .state
-            .downcast_mut::<TrackListState<Renderer::Paragraph>>();
         let path = entry.path.clone();
         if is_right {
+            state.hovered.set(None);
             state.menu_hover = None;
             shell.publish(Message::OpenTrackMenu(path, pos));
             shell.capture_event();
@@ -438,12 +470,25 @@ where
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let library = &self.player.library;
         let count = library.rows.len();
         let bounds = layout.bounds();
+        let state = tree
+            .state
+            .downcast_ref::<TrackListState<Renderer::Paragraph>>();
+        // Derive hover from the live cursor so wheel scrolls and list mutations
+        // never leave a highlight pinned to a stale row index.
+        let hovered_row = if self.player.context_menu.is_some() {
+            None
+        } else {
+            cursor
+                .position_over(*viewport)
+                .and_then(|pos| row_at(pos, &bounds, ROW, count))
+        };
+        state.hovered.set(hovered_row);
         let (first, end) = visible_range(viewport, &bounds, ROW, count);
         if first >= end {
             return;
@@ -451,9 +496,6 @@ where
         let cols = TrackColumns::from_width(bounds.width);
         let title_fit = (cols.title_w - 1.0).max(0.0);
         let artist_fit = (cols.artist_w - 1.0).max(0.0);
-        let state = tree
-            .state
-            .downcast_ref::<TrackListState<Renderer::Paragraph>>();
         let Ok(mut cache) = state.cache.try_borrow_mut() else {
             return;
         };
@@ -470,11 +512,12 @@ where
             let path = entry.path.as_path();
             let current = current_path == Some(path);
             let selected = selected_path == Some(path);
+            let hovered = hovered_row == Some(display_index);
             let tag = library.tags.get(path);
             let has_tags = tag.is_some();
             let row_y = bounds.y + display_index as f32 * ROW;
 
-            if current || selected {
+            if current || selected || hovered {
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: Rectangle::new(
@@ -485,7 +528,13 @@ where
                         shadow: Shadow::default(),
                         snap: true,
                     },
-                    if current { TINT } else { RAISED },
+                    if current {
+                        TINT
+                    } else if selected {
+                        RAISED
+                    } else {
+                        Color { a: 0.6, ..RAISED }
+                    },
                 );
             }
 
@@ -777,6 +826,16 @@ where
     }
 }
 
+pub(crate) fn track_row_labels<'a>(
+    path: &'a Path,
+    info: Option<&'a player_core::TrackMetadata>,
+) -> (Cow<'a, str>, &'a str) {
+    (
+        display_title(path, info),
+        non_empty(info.and_then(|tag| tag.artist.as_deref())).unwrap_or("—"),
+    )
+}
+
 fn build_track_row<P: text::Paragraph<Font = iced::Font>>(
     entry: &ListedTrack,
     info: Option<&player_core::TrackMetadata>,
@@ -787,10 +846,7 @@ fn build_track_row<P: text::Paragraph<Font = iced::Font>>(
     label: &mut String,
 ) -> CachedTrackRow<P> {
     let path = entry.path.as_path();
-    let title: Cow<'_, str> = info
-        .and_then(|tag| tag.title.as_deref())
-        .map_or_else(|| name_cow(path), Cow::Borrowed);
-    let artist = info.and_then(|tag| tag.artist.as_deref()).unwrap_or("—");
+    let (title, artist) = track_row_labels(path, info);
     let fmt_label = format_label(path);
 
     label.clear();
@@ -878,14 +934,14 @@ impl<P> FolderRowCache<P> {
 }
 
 struct FolderTreeState<P> {
-    hovered: Option<usize>,
+    hovered: Cell<Option<usize>>,
     cache: RefCell<FolderRowCache<P>>,
 }
 
 impl<P> Default for FolderTreeState<P> {
     fn default() -> Self {
         Self {
-            hovered: None,
+            hovered: Cell::new(None),
             cache: RefCell::new(FolderRowCache::new()),
         }
     }
@@ -964,8 +1020,8 @@ where
                 let next_hover = cursor
                     .position_over(*viewport)
                     .and_then(|pos| row_at(pos, &bounds, FOLDER_ROW, folders.len()));
-                if state.hovered != next_hover {
-                    state.hovered = next_hover;
+                if state.hovered.get() != next_hover {
+                    state.hovered.set(next_hover);
                     shell.request_redraw();
                 }
             }
@@ -1037,20 +1093,24 @@ where
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let library = &self.player.library;
         let folders = &library.visible_folders;
         let count = folders.len();
         let bounds = layout.bounds();
+        let state = tree
+            .state
+            .downcast_ref::<FolderTreeState<Renderer::Paragraph>>();
+        let hovered_row = cursor
+            .position_over(*viewport)
+            .and_then(|pos| row_at(pos, &bounds, FOLDER_ROW, count));
+        state.hovered.set(hovered_row);
         let (first, end) = visible_range(viewport, &bounds, FOLDER_ROW, count);
         if first >= end {
             return;
         }
-        let state = tree
-            .state
-            .downcast_ref::<FolderTreeState<Renderer::Paragraph>>();
         let Ok(mut cache) = state.cache.try_borrow_mut() else {
             return;
         };
@@ -1060,7 +1120,7 @@ where
         for (offset, folder) in folders[first..end].iter().enumerate() {
             let index = first + offset;
             let active = selected == Some(folder.path.as_ref());
-            let hovered = state.hovered == Some(index);
+            let hovered = hovered_row == Some(index);
             let icon_color = if active { MINT } else { MUTED };
             let text_color = if active { MINT } else { TEXT };
             let row_y = bounds.y + index as f32 * FOLDER_ROW;

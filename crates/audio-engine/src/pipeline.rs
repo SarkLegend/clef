@@ -189,6 +189,10 @@ impl Pipeline {
         self.publish(Some(AudioEvent::Error(error)));
     }
 
+    pub fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn emit_error(&self, error: AudioError) {
         let _ = self
             .events
@@ -199,23 +203,31 @@ impl Pipeline {
         let combined_gain = self.volume * self.replay_gain;
         let eq = self.writer.eq.clone();
         let position = self.current_position();
-        let (writer, mut output) = Writer::with_shared(capacity, self.rate, combined_gain, eq);
-        output.set_sample_rate(new_rate);
+        let (writer, output) = Writer::with_shared(capacity, new_rate, combined_gain, eq);
         self.writer = writer;
         self.rate = new_rate;
         self.origin = 0;
         self.offset = position;
         self.next_at = None;
         self.exhausted = false;
+        let mut error = None;
         if let Some(track) = &mut self.current {
             track.set_output_rate(new_rate);
-            track.seek(position)?;
+            if let Err(err) = track.seek(position) {
+                self.reset(None);
+                error = Some(err);
+            }
         }
         if let Some(next) = &mut self.next {
             next.set_output_rate(new_rate);
-            next.seek(Duration::ZERO)?;
+            if let Err(err) = next.seek(Duration::ZERO) {
+                self.next = None;
+                self.next_replay_gain = 1.0;
+                error = Some(err);
+            }
         }
-        self.publish(None);
+        self.writer.play(self.state == PlaybackState::Playing);
+        self.publish(error.map(AudioEvent::Error));
         Ok(output)
     }
 
@@ -236,11 +248,33 @@ impl Pipeline {
         self.writer.eq.clone()
     }
 
+    fn discard_preload(&mut self) -> Result<(), AudioError> {
+        self.next = None;
+        self.next_replay_gain = 1.0;
+        if self.next_at.take().is_some() {
+            let position = self.current_position();
+            self.writer.discard();
+            self.writer.clear_next_gain();
+            self.origin = self.writer.written;
+            self.offset = position;
+            self.exhausted = false;
+            if let Some(track) = &mut self.current
+                && let Err(error) = track.seek(position)
+            {
+                self.exhausted = true;
+                self.publish(None);
+                return Err(error);
+            }
+            self.publish(None);
+        }
+        Ok(())
+    }
+
     pub fn command(&mut self, command: AudioCommand) {
         self.progress();
         let replaces = command.replaces_playback();
         if replaces {
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
         }
         if let Err(error) = self.apply(command) {
             if replaces {
@@ -316,11 +350,7 @@ impl Pipeline {
                     }
                     return Ok(());
                 }
-                if self.next_at.is_some() {
-                    return Ok(());
-                }
-                self.next = None;
-                self.next_replay_gain = 1.0;
+                self.discard_preload()?;
                 let mut next = Track::open(path, self.rate)?;
                 next.prime()?;
                 self.next = Some(next);
@@ -329,24 +359,7 @@ impl Pipeline {
                 return Ok(());
             }
             AudioCommand::CancelPreload => {
-                self.next = None;
-                self.next_replay_gain = 1.0;
-                if self.next_at.take().is_some() {
-                    let position = self.current_position();
-                    self.writer.discard();
-                    self.writer.clear_next_gain();
-                    self.origin = self.writer.written;
-                    self.offset = position;
-                    self.exhausted = false;
-                    if let Some(track) = &mut self.current
-                        && let Err(error) = track.seek(position)
-                    {
-                        self.exhausted = true;
-                        self.publish(None);
-                        return Err(error);
-                    }
-                    self.publish(None);
-                }
+                self.discard_preload()?;
                 return Ok(());
             }
             _ => return Ok(()),

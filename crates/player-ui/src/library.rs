@@ -16,8 +16,9 @@ use iced::{Task, widget::image::Handle};
 use image::{ImageFormat, ImageReader, Limits};
 use lru::LruCache;
 use player_core::{
-    FileStamp, Folder, FolderScanner, ListedTrack, MetadataCache, PlaybackState, Playlist,
-    QueueManager, TagCache, TrackMetadata, is_browsable_path, is_playable_path, is_playlist_path,
+    CoverKey, FileStamp, Folder, FolderScanner, ListedTrack, MetadataCache, PlaybackState,
+    Playlist, QueueManager, TagCache, TrackMetadata, compare_natural_ci, format_label,
+    is_browsable_path, is_playable_path, is_playlist_path, leading_track_number,
 };
 
 use crate::{Message, Player, UiError, worker};
@@ -28,6 +29,12 @@ pub(crate) const MAX_CACHED_TAGS: usize = 50_000;
 // Each cached handle owns at most 192 * 192 * 4 bytes, for 3.375 MiB total.
 fn cover_count() -> NonZeroUsize {
     NonZeroUsize::new(24).unwrap_or(NonZeroUsize::MIN)
+}
+
+// Share decoded sidecar covers across tracks in the same folder without
+// retaining unbounded extra pixel buffers.
+fn sidecar_cover_count() -> NonZeroUsize {
+    NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN)
 }
 
 struct FolderNode {
@@ -107,6 +114,7 @@ impl Listing {
 
     fn from_playlist(
         playlist: Playlist,
+        stamps: Option<Arc<HashMap<PathBuf, FileStamp>>>,
         cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
     ) -> Self {
         let base = playlist
@@ -138,12 +146,12 @@ impl Listing {
         let rows: Vec<_> = (0..tracks.len()).collect();
         let (queued_rows, paths) = queue_entries(&tracks, &rows);
         let mut cached_tags = Vec::new();
-        if let Some((slot, dir)) = cache_ctx
+        if let (Some((slot, dir)), Some(map)) = (cache_ctx, stamps.as_deref())
             && let Ok(mut guard) = slot.lock()
         {
             let cache = guard.get_or_insert_with(|| TagCache::load_from(dir));
             for track in &tracks {
-                if let Some(stamp) = FileStamp::from_path(&track.path)
+                if let Some(&stamp) = map.get(&track.path)
                     && let Some(meta) = cache.get(&track.path, stamp)
                 {
                     cached_tags.push(meta.clone());
@@ -160,8 +168,14 @@ impl Listing {
             queued_rows,
             paths,
             cached_tags,
-            stamps: None,
+            stamps,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_cached_tags(mut self, cached_tags: Vec<TrackMetadata>) -> Self {
+        self.cached_tags = cached_tags;
+        self
     }
 }
 
@@ -171,6 +185,27 @@ fn queue_entries(tracks: &[ListedTrack], rows: &[usize]) -> (Vec<usize>, Vec<Pat
         .filter(|&i| is_playable_path(&tracks[i].path))
         .map(|i| (i, tracks[i].path.clone()))
         .unzip()
+}
+
+pub(crate) struct SidecarCoverCache {
+    epoch: u64,
+    pub(crate) lru: LruCache<PathBuf, (FileStamp, Option<CachedCover>)>,
+}
+
+impl SidecarCoverCache {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            lru: LruCache::new(sidecar_cover_count()),
+        }
+    }
+
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.lru.clear();
+            self.epoch = epoch;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -190,6 +225,65 @@ pub enum ExternalOpen {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    TrackNumber,
+    Title,
+    Artist,
+    Format,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrackSort {
+    #[default]
+    Default,
+    By {
+        column: SortColumn,
+        direction: SortDirection,
+    },
+}
+
+impl TrackSort {
+    #[must_use]
+    pub fn toggle(self, column: SortColumn) -> Self {
+        match self {
+            Self::By {
+                column: current,
+                direction: SortDirection::Ascending,
+            } if current == column => Self::By {
+                column,
+                direction: SortDirection::Descending,
+            },
+            Self::By {
+                column: current,
+                direction: SortDirection::Descending,
+            } if current == column => Self::Default,
+            _ => Self::By {
+                column,
+                direction: SortDirection::Ascending,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn direction_for(self, column: SortColumn) -> Option<SortDirection> {
+        match self {
+            Self::By {
+                column: current,
+                direction,
+            } if current == column => Some(direction),
+            Self::Default | Self::By { .. } => None,
+        }
+    }
+}
+
 pub struct Library {
     pub root: Option<Arc<Folder>>,
     folder_nodes: Vec<FolderNode>,
@@ -200,6 +294,7 @@ pub struct Library {
     pub expanded: HashSet<PathBuf>,
     pub filter: String,
     pub(crate) filter_query: String,
+    pub sort: TrackSort,
     pub selected: Option<PathBuf>,
     pub rows: Vec<usize>,
     pub row_count_caption: (usize, String),
@@ -209,7 +304,12 @@ pub struct Library {
     queued_rows: Vec<usize>,
     pub tags: HashMap<PathBuf, TrackMetadata>,
     stamps: Arc<HashMap<PathBuf, FileStamp>>,
+    playlist_stamps: Arc<HashMap<PathBuf, FileStamp>>,
     pub covers: LruCache<PathBuf, Option<CachedCover>>,
+    pub(crate) sidecar_covers: Arc<Mutex<SidecarCoverCache>>,
+    pub(crate) sidecar_epoch: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) cover_decodes: Arc<AtomicUsize>,
     pub scanning: bool,
     pub picking: bool,
     pub loading_cover: bool,
@@ -234,6 +334,7 @@ impl Default for Library {
             expanded: HashSet::new(),
             filter: String::new(),
             filter_query: String::new(),
+            sort: TrackSort::Default,
             selected: None,
             rows: Vec::new(),
             row_count_caption: (0, "0 tracks".to_owned()),
@@ -241,7 +342,12 @@ impl Default for Library {
             queued_rows: Vec::new(),
             tags: HashMap::new(),
             stamps: Arc::default(),
+            playlist_stamps: Arc::default(),
             covers: LruCache::new(cover_count()),
+            sidecar_covers: Arc::new(Mutex::new(SidecarCoverCache::new())),
+            sidecar_epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            cover_decodes: Arc::new(AtomicUsize::new(0)),
             scanning: false,
             picking: false,
             loading_cover: false,
@@ -263,6 +369,7 @@ pub fn name_cow(path: &Path) -> Cow<'_, str> {
         .to_string_lossy()
 }
 
+#[cfg(test)]
 pub fn name(path: &Path) -> String {
     name_cow(path).into_owned()
 }
@@ -390,6 +497,23 @@ fn build_folder_listing(
         Listing::from_scan(root, Some(folder), stamps, Some(&ctx))
     } else {
         Listing::new(root, Some(folder))
+    }
+}
+
+fn load_playlist_listing(
+    path: &Path,
+    cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+) -> Result<Listing, UiError> {
+    if let Some(ctx) = cache_ctx {
+        let (playlist, stamps) = Playlist::load_with_stamps(path)?;
+        Ok(Listing::from_playlist(
+            playlist,
+            Some(Arc::new(stamps)),
+            Some(ctx),
+        ))
+    } else {
+        let playlist = Playlist::load(path)?;
+        Ok(Listing::from_playlist(playlist, None, None))
     }
 }
 
@@ -547,11 +671,10 @@ impl Library {
         let request = self.request;
         worker(
             move || {
-                let playlist = Playlist::load(&path)?;
-                Ok(ExternalOpen::Playlist(Arc::new(Listing::from_playlist(
-                    playlist,
+                Ok(ExternalOpen::Playlist(Arc::new(load_playlist_listing(
+                    &path,
                     cache_ctx.as_ref(),
-                ))))
+                )?)))
             },
             move |result| Message::ExternalOpened(request, result),
         )
@@ -586,10 +709,7 @@ impl Library {
             return true;
         }
         let path = &track.path;
-        let file_name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
+        let file_name = name_cow(path);
         contains_ignore_case(&file_name, query)
             || contains_ignore_case(&track.relative_folder, query)
             || self.tags.get(path).is_some_and(|info| {
@@ -619,7 +739,11 @@ impl Player {
             .and_then(|i| library.queued_rows.get(i))
             .filter(|&&row| library.tracks[row].path == *path)
             .or_else(|| library.queued_rows.get(self.queue.index_of(path)?))?;
-        library.rows.binary_search(source).ok()
+        if library.sort == TrackSort::Default {
+            library.rows.binary_search(source).ok()
+        } else {
+            library.rows.iter().position(|&row| row == *source)
+        }
     }
 
     pub fn refilter(&mut self) {
@@ -642,6 +766,7 @@ impl Player {
         let is_playlist = listing.playlist.is_some();
         if is_playlist {
             self.library.active_playlist = listing.playlist;
+            self.library.playlist_stamps = listing.stamps.unwrap_or_default();
             if listing.missing_entries == 1 {
                 self.error = Some("Loaded playlist (1 missing entry skipped).".into());
             } else if listing.missing_entries > 1 {
@@ -661,6 +786,14 @@ impl Player {
             if !same_root {
                 self.library.expanded.clear();
                 self.library.covers.clear();
+                let epoch = self
+                    .library
+                    .sidecar_epoch
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                if let Ok(mut sidecars) = self.library.sidecar_covers.try_lock() {
+                    sidecars.sync_epoch(epoch);
+                }
                 self.library.tags.clear();
                 self.library.stamps = listing.stamps.unwrap_or_default();
             }
@@ -668,6 +801,7 @@ impl Player {
                 self.library.expanded.insert(parent.to_owned());
             }
             self.library.active_playlist = None;
+            self.library.playlist_stamps = Arc::default();
             self.state.root_folder = Some(root.path.clone());
             self.state.selected_folder = Some(listing.selected);
             self.library.root = Some(root);
@@ -691,11 +825,14 @@ impl Player {
         self.library.sync_row_count_caption();
         self.library.queued_rows = listing.queued_rows;
         self.library.clear_filter();
+        self.library.sort = TrackSort::Default;
         self.library.selected = None;
         self.library.list_revision = self.library.list_revision.wrapping_add(1);
         self.queue = QueueManager::with_current(listing.paths, self.state.track.as_deref());
         self.queue.set_shuffle(self.state.shuffle);
         self.queue.set_repeat(self.state.repeat);
+        // Sort fully cached folders first so only the final successor is preloaded.
+        let batch = self.load_batch(0);
         self.preload();
         if self.playback == PlaybackState::Stopped && self.queue.current().is_none() {
             self.state.track = None;
@@ -703,13 +840,15 @@ impl Player {
             self.engine_duration = None;
             self.preview = None;
         }
+        // Fully cached listings skip `Message::Tags`, so apply cached ReplayGain now.
+        self.sync_replay_gain();
         prune_cached_tags(
             &mut self.library.tags,
             self.state.track.as_deref(),
             &self.library.tracks,
             MAX_CACHED_TAGS,
         );
-        Task::batch([self.load_batch(0), self.load_cover(), crate::reset_scroll()])
+        Task::batch([batch, self.load_cover(), crate::reset_scroll()])
     }
 
     // Only the active folder is read. Returning to update between batches lets a
@@ -730,6 +869,13 @@ impl Player {
             let generation = self.library.generation;
             let active_generation = Arc::clone(&self.library.active_generation);
             let cache_ctx = self.library.cache_ctx(self.state.tag_cache);
+            let active_stamps = if self.library.active_playlist.is_some() {
+                &self.library.playlist_stamps
+            } else {
+                &self.library.stamps
+            };
+            let stamps = (cache_ctx.is_some() && !active_stamps.is_empty())
+                .then(|| Arc::clone(active_stamps));
             return worker(
                 move || {
                     Ok(read_metadata_batch_cached(
@@ -737,6 +883,7 @@ impl Player {
                         generation,
                         &active_generation,
                         cache_ctx.as_ref(),
+                        stamps.as_deref(),
                     )
                     .into())
                 },
@@ -780,9 +927,9 @@ impl Player {
     }
 
     fn order_completed_folders(&mut self, batch: Range<usize>) {
-        // Never reorder an explicit playlist.
+        // Never reorder an explicit playlist unless the user activated a column sort.
         if self.library.active_playlist.is_some() {
-            if !self.library.filter_query.is_empty() {
+            if !self.library.filter_query.is_empty() || self.library.sort != TrackSort::Default {
                 self.refresh_tracks(batch, false);
             }
             return;
@@ -813,13 +960,46 @@ impl Player {
             }
             library.ordered = index + 1;
         }
-        if reordered || !library.filter_query.is_empty() {
+        if reordered || !library.filter_query.is_empty() || library.sort != TrackSort::Default {
             self.refresh_tracks(start..end, reordered);
         }
     }
 
     fn refresh_tracks(&mut self, range: Range<usize>, reordered: bool) {
         let library = &mut self.library;
+        let full_rebuild = library.sort != TrackSort::Default
+            || (range.start == 0 && range.end == library.tracks.len());
+        if full_rebuild {
+            let mut matches: Vec<usize> = (0..library.tracks.len())
+                .filter(|&i| library.matches(&library.tracks[i], &library.filter_query))
+                .collect();
+            if let TrackSort::By { column, direction } = library.sort {
+                sort_rows(
+                    &library.tracks,
+                    &library.tags,
+                    column,
+                    direction,
+                    &mut matches,
+                );
+            }
+            if !reordered && library.rows == matches {
+                return;
+            }
+            let (playable_rows, paths) = queue_entries(&library.tracks, &matches);
+            let changed = self.queue.replace_range(
+                0..library.queued_rows.len(),
+                paths,
+                self.state.track.as_deref(),
+            );
+            library.rows = matches;
+            library.sync_row_count_caption();
+            library.queued_rows = playable_rows;
+            library.list_revision = library.list_revision.wrapping_add(1);
+            if changed {
+                self.preload();
+            }
+            return;
+        }
         let affected = |rows: &[usize]| {
             rows.partition_point(|&i| i < range.start)..rows.partition_point(|&i| i < range.end)
         };
@@ -857,19 +1037,177 @@ impl Player {
         // out multiple large decodes on the blocking pool during rapid skips.
         self.library.loading_cover = true;
         let cache = self.library.metadata.clone();
+        let sidecar_covers = Arc::clone(&self.library.sidecar_covers);
+        let sidecar_epoch = Arc::clone(&self.library.sidecar_epoch);
+        let expected_epoch = sidecar_epoch.load(Ordering::Acquire);
+        #[cfg(test)]
+        let cover_decodes = Arc::clone(&self.library.cover_decodes);
         let source = path.clone();
         worker(
             move || {
-                let mut cache = cache.lock().map_err(|_| UiError::Metadata)?;
-                let track = cache.get(&source)?;
-                Ok((
-                    track.metadata.clone(),
-                    track.cover_art.as_deref().and_then(decode_cover),
-                ))
+                let mut reused: Option<Option<CachedCover>> = None;
+                let track = {
+                    let mut cache = cache.lock().map_err(|_| UiError::Metadata)?;
+                    cache.resolve_track(&source, |sidecar_path, stamp| {
+                        if let Ok(mut sidecars) = sidecar_covers.lock() {
+                            let current_epoch = sidecar_epoch.load(Ordering::Acquire);
+                            sidecars.sync_epoch(current_epoch);
+                            if current_epoch == expected_epoch
+                                && let Some((cached_stamp, cached)) = sidecars.lru.get(sidecar_path)
+                                && *cached_stamp == stamp
+                            {
+                                reused = Some(cached.clone());
+                                return true;
+                            }
+                        }
+                        false
+                    })?
+                };
+                if let Some(cached) = reused {
+                    return Ok((track.metadata, cached));
+                }
+                let decoded = track.cover_art.as_deref().and_then(|bytes| {
+                    #[cfg(test)]
+                    cover_decodes.fetch_add(1, Ordering::Relaxed);
+                    decode_cover(bytes)
+                });
+                if let Some(CoverKey::Sidecar { path, stamp }) = track.cover_key
+                    && let Ok(mut sidecars) = sidecar_covers.lock()
+                {
+                    let current_epoch = sidecar_epoch.load(Ordering::Acquire);
+                    sidecars.sync_epoch(current_epoch);
+                    if current_epoch == expected_epoch {
+                        sidecars.lru.put(path, (stamp, decoded.clone()));
+                    }
+                }
+                Ok((track.metadata, decoded))
             },
             move |result| Message::Cover(path, result),
         )
     }
+}
+
+fn cmp_opt<T>(
+    a: Option<T>,
+    b: Option<T>,
+    direction: SortDirection,
+    cmp: impl FnOnce(T, T) -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(x), Some(y)) => match direction {
+            SortDirection::Ascending => cmp(x, y),
+            SortDirection::Descending => cmp(y, x),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+pub(crate) fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn display_title<'a>(path: &'a Path, tag: Option<&'a TrackMetadata>) -> Cow<'a, str> {
+    non_empty(tag.and_then(|t| t.title.as_deref())).map_or_else(|| name_cow(path), Cow::Borrowed)
+}
+
+enum SortKey<'a> {
+    TrackNumber(Option<u32>),
+    Title,
+    Artist(Option<&'a str>),
+    Format(Option<Cow<'static, str>>),
+    Duration(Option<std::time::Duration>),
+}
+
+struct SortRow<'a> {
+    idx: usize,
+    title: Cow<'a, str>,
+    folder: &'a str,
+    key: SortKey<'a>,
+}
+
+fn sort_rows(
+    tracks: &[ListedTrack],
+    tags: &HashMap<PathBuf, TrackMetadata>,
+    column: SortColumn,
+    direction: SortDirection,
+    rows: &mut Vec<usize>,
+) {
+    if rows.len() <= 1 {
+        return;
+    }
+    let mut entries: Vec<SortRow<'_>> = rows
+        .iter()
+        .map(|&idx| {
+            let track = &tracks[idx];
+            let tag = tags.get(&track.path);
+            let title = display_title(&track.path, tag);
+            let key = match column {
+                SortColumn::TrackNumber => {
+                    SortKey::TrackNumber(tag.and_then(|t| t.track_number).or_else(|| {
+                        track
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(leading_track_number)
+                    }))
+                }
+                SortColumn::Title => SortKey::Title,
+                SortColumn::Artist => {
+                    SortKey::Artist(non_empty(tag.and_then(|t| t.artist.as_deref())))
+                }
+                SortColumn::Format => {
+                    let label = format_label(&track.path);
+                    SortKey::Format((!label.is_empty()).then_some(label))
+                }
+                SortColumn::Duration => SortKey::Duration(tag.and_then(|t| t.duration)),
+            };
+            SortRow {
+                idx,
+                title,
+                folder: track.relative_folder.as_ref(),
+                key,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let primary = match (&a.key, &b.key) {
+            (&SortKey::TrackNumber(x), &SortKey::TrackNumber(y)) => {
+                cmp_opt(x, y, direction, |x, y| x.cmp(&y))
+            }
+            (SortKey::Title, SortKey::Title) => {
+                let ord = compare_natural_ci(&a.title, &b.title);
+                match direction {
+                    SortDirection::Ascending => ord,
+                    SortDirection::Descending => ord.reverse(),
+                }
+            }
+            (&SortKey::Artist(x), &SortKey::Artist(y)) => {
+                cmp_opt(x, y, direction, compare_natural_ci)
+            }
+            (SortKey::Format(x), SortKey::Format(y)) => {
+                cmp_opt(x.as_deref(), y.as_deref(), direction, compare_natural_ci)
+            }
+            (&SortKey::Duration(x), &SortKey::Duration(y)) => {
+                cmp_opt(x, y, direction, |x, y| x.cmp(&y))
+            }
+            _ => std::cmp::Ordering::Equal,
+        };
+        primary
+            .then_with(|| {
+                if column == SortColumn::Title {
+                    a.title.cmp(&b.title)
+                } else {
+                    compare_natural_ci(&a.title, &b.title).then_with(|| a.title.cmp(&b.title))
+                }
+            })
+            .then_with(|| compare_natural_ci(a.folder, b.folder))
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+    rows.clear();
+    rows.extend(entries.into_iter().map(|row| row.idx));
 }
 
 #[cfg(test)]
@@ -899,10 +1237,9 @@ pub(crate) fn open_external_path_with_cache(
     }
     if meta.is_file() {
         if is_playlist_path(&path) {
-            let playlist = Playlist::load(&path)?;
-            return Ok(ExternalOpen::Playlist(Arc::new(Listing::from_playlist(
-                playlist, cache_ctx,
-            ))));
+            return Ok(ExternalOpen::Playlist(Arc::new(load_playlist_listing(
+                &path, cache_ctx,
+            )?)));
         }
         if !is_browsable_path(&path) {
             return Err(UiError::Core(player_core::CoreError::UnsupportedFormat(
@@ -936,7 +1273,7 @@ pub(crate) fn read_metadata_batch(
     generation: u64,
     active_generation: &AtomicU64,
 ) -> Vec<TrackMetadata> {
-    read_metadata_batch_cached(paths, generation, active_generation, None)
+    read_metadata_batch_cached(paths, generation, active_generation, None, None)
 }
 
 pub(crate) fn read_metadata_batch_cached(
@@ -944,6 +1281,7 @@ pub(crate) fn read_metadata_batch_cached(
     generation: u64,
     active_generation: &AtomicU64,
     cache_ctx: Option<&(Arc<Mutex<Option<TagCache>>>, PathBuf)>,
+    stamps: Option<&HashMap<PathBuf, FileStamp>>,
 ) -> Vec<TrackMetadata> {
     if paths.is_empty() || active_generation.load(Ordering::Acquire) != generation {
         return Vec::new();
@@ -1002,7 +1340,10 @@ pub(crate) fn read_metadata_batch_cached(
     {
         let cache = guard.get_or_insert_with(|| TagCache::load_from(dir));
         for tag in &results {
-            if let Some(stamp) = FileStamp::from_path(&tag.path) {
+            if let Some(stamp) = stamps
+                .and_then(|map| map.get(&tag.path).copied())
+                .or_else(|| FileStamp::from_path(&tag.path))
+            {
                 cache.insert(stamp, tag.clone());
             }
         }

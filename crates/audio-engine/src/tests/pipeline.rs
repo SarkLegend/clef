@@ -681,3 +681,194 @@ fn preload_gain_updates_when_buffered_and_survives_volume_seek_and_invalid_gain(
     );
     assert!((out2.clock.gain() - 0.8).abs() < 1e-6);
 }
+
+#[test]
+fn replacing_buffered_preload_switches_to_new_successor_gaplessly() {
+    let first = wav(8000, 1, &[8192; 100]);
+    let second = wav(8000, 1, &[-8192; 12]);
+    let third = wav(8000, 1, &[8192; 8]);
+    let (mut decoder, mut output, events) = pipeline(150);
+    decoder.command(AudioCommand::SetVolume(0.5));
+    decoder.command(AudioCommand::Play(first.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
+    decoder.pump();
+    // Settle the 40-frame (5 ms at 8 kHz) initial fade-in.
+    output.render(&mut [0.0_f32; 40 * 2], 2);
+
+    decoder.command(AudioCommand::PreloadNext {
+        path: third.path().to_owned(),
+        replay_gain: 2.0,
+    });
+    decoder.pump();
+
+    let mut rest = vec![0.0_f32; 64 * 2];
+    output.render(&mut rest, 2);
+    for &sample in &rest[..60 * 2] {
+        assert!((sample - 0.125).abs() < 1e-6, "sample={sample}");
+    }
+    for &sample in &rest[60 * 2..] {
+        assert!((sample - 0.25).abs() < 1e-6, "sample={sample}");
+    }
+
+    decoder.pump();
+    assert_eq!(
+        decoder.status.snapshot().track.as_deref(),
+        Some(third.path())
+    );
+    let mut tail = [0.0_f32; 4 * 2];
+    output.render(&mut tail, 2);
+    for &sample in &tail {
+        assert!((sample - 0.25).abs() < 1e-6, "sample={sample}");
+    }
+    decoder.pump();
+    let changed: Vec<_> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            AudioEvent::TrackChanged(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, [third.path().to_owned()]);
+}
+
+#[test]
+fn replacing_buffered_preload_with_missing_track_discards_old_successor() {
+    let first = wav(8000, 1, &[8192; 100]);
+    let second = wav(8000, 1, &[-8192; 12]);
+    let missing = first.path().with_extension("missing.mp3");
+    let (mut decoder, mut output, events) = pipeline(150);
+    decoder.command(AudioCommand::Play(first.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: second.path().to_owned(),
+        replay_gain: 1.0,
+    });
+    decoder.pump();
+    output.render(&mut [0.0_f32; 40 * 2], 2);
+
+    decoder.command(AudioCommand::PreloadNext {
+        path: missing.clone(),
+        replay_gain: 1.0,
+    });
+    decoder.pump();
+
+    let mut rest = vec![0.0_f32; 70 * 2];
+    output.render(&mut rest, 2);
+    assert_eq!(&rest[..60 * 2], &[0.25; 60 * 2]);
+    assert_eq!(&rest[60 * 2..], &[0.0; 10 * 2]);
+
+    decoder.pump();
+    let seen: Vec<_> = events
+        .try_iter()
+        .filter(|e| !matches!(e, AudioEvent::Snapshot(_)))
+        .collect();
+    assert!(
+        seen.iter().any(
+            |e| matches!(e, AudioEvent::Error(AudioError::Open { path, .. }) if path == &missing)
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(e, AudioEvent::EndOfTrack)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|e| !matches!(e, AudioEvent::TrackChanged(_))),
+        "{seen:?}"
+    );
+}
+
+fn copy_m4a_to_dir(dir: &std::path::Path, name: &str, frames: usize) -> std::path::PathBuf {
+    let chunk = vec![8192_i16; frames];
+    let temp = m4a_alac(8000, &[&chunk]);
+    let dest = dir.join(name);
+    std::fs::copy(temp.path(), &dest).unwrap();
+    dest
+}
+
+#[test]
+fn rebuild_with_deleted_current_resets_state_and_publishes_new_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let current = copy_m4a_to_dir(dir.path(), "current.m4a", 400);
+    let next = wav(8000, 1, &[-8192_i16; 100]);
+    let (mut decoder, mut output, events) = pipeline(1000);
+    decoder.command(AudioCommand::Play(current.clone()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: next.path().to_owned(),
+        replay_gain: 1.5,
+    });
+    decoder.pump(); // hits EOF on current and queues next
+    // Consume fewer frames than duration so rebuild seeks before EOF and reopens ISO-MP4.
+    output.render(&mut [0.0_f32; 80 * 2], 2);
+    std::fs::remove_file(&current).unwrap();
+
+    let mut rebuilt = decoder.rebuild(16_000, 4000).unwrap();
+    assert_eq!(decoder.status.sample_rate(), 16_000);
+    let snap = decoder.status.snapshot();
+    assert_eq!(snap.state, PlaybackState::Stopped);
+    assert_eq!(snap.track, None);
+    assert_eq!(snap.position, Duration::ZERO);
+    let seen: Vec<_> = events.try_iter().collect();
+    assert!(
+        seen.iter().any(
+            |e| matches!(e, AudioEvent::Error(AudioError::Open { path, .. }) if path == &current)
+        ),
+        "{seen:?}"
+    );
+    let mut silence = [1.0_f32; 8];
+    rebuilt.render(&mut silence, 2);
+    assert_eq!(silence, [0.0; 8]);
+}
+
+#[test]
+fn rebuild_with_deleted_next_clears_preload_and_keeps_current_playing() {
+    let dir = tempfile::tempdir().unwrap();
+    let current = wav(8000, 1, &[8192_i16; 400]);
+    let next = copy_m4a_to_dir(dir.path(), "next.m4a", 120);
+    let (mut decoder, mut output, events) = pipeline(1000);
+    decoder.command(AudioCommand::Play(current.path().to_owned()));
+    decoder.command(AudioCommand::PreloadNext {
+        path: next.clone(),
+        replay_gain: 1.5,
+    });
+    decoder.pump(); // fills current and EOFs next
+    output.render(&mut [0.0_f32; 80 * 2], 2);
+    std::fs::remove_file(&next).unwrap();
+
+    let mut rebuilt = decoder.rebuild(16_000, 4000).unwrap();
+    assert_eq!(decoder.status.sample_rate(), 16_000);
+    let snap = decoder.status.snapshot();
+    assert_eq!(snap.state, PlaybackState::Playing);
+    assert_eq!(snap.track.as_deref(), Some(current.path()));
+    let seen: Vec<_> = events.try_iter().collect();
+    assert!(
+        seen.iter().any(
+            |e| matches!(e, AudioEvent::Error(AudioError::Open { path, .. }) if path == &next)
+        ),
+        "{seen:?}"
+    );
+
+    // Current track finishes cleanly without playing or changing to the deleted next track.
+    let mut tail = vec![0.0_f32; 1024 * 2];
+    let mut saw_eof = false;
+    for _ in 0..8 {
+        decoder.pump();
+        rebuilt.render(&mut tail, 2);
+        for event in events.try_iter() {
+            assert!(
+                !matches!(event, AudioEvent::TrackChanged(_)),
+                "unexpected TrackChanged: {event:?}"
+            );
+            if matches!(event, AudioEvent::EndOfTrack) {
+                saw_eof = true;
+            }
+        }
+        if saw_eof {
+            break;
+        }
+    }
+    assert!(saw_eof);
+}

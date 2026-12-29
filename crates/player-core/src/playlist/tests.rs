@@ -112,3 +112,34 @@ fn save_replaces_playlist_atomically_and_rejects_newlines() {
     assert!(Playlist::save(&pl_path, &[bad], PlaylistPathMode::Relative).is_err());
     assert_eq!(fs::read_to_string(&pl_path).unwrap(), "#EXTM3U\nb.flac\n");
 }
+
+#[test]
+fn load_with_stamps_collects_existing_file_stamps_and_omits_missing_or_dirs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let a = root.join("a.flac");
+    let b = sub.join("b.mp3");
+    let missing = root.join("missing.wav");
+    fs::write(&a, b"audio-a").unwrap();
+    fs::write(&b, b"audio-b-longer").unwrap();
+
+    let pl_path = root.join("mix.m3u8");
+    let content = format!(
+        "#EXTM3U\na.flac\n{}\nsub\nmissing.wav\na.flac\n",
+        b.to_string_lossy()
+    );
+    fs::write(&pl_path, content).unwrap();
+
+    let expected_playlist = Playlist::load(&pl_path).unwrap();
+    let (loaded, stamps) = Playlist::load_with_stamps(&pl_path).unwrap();
+    assert_eq!(loaded, expected_playlist);
+    assert_eq!(loaded.entries, vec![a.clone(), b.clone(), a.clone()]);
+    assert_eq!(loaded.missing, vec![sub.clone(), missing.clone()]);
+    assert_eq!(stamps.len(), 2);
+    assert_eq!(stamps.get(&a), FileStamp::from_path(&a).as_ref());
+    assert_eq!(stamps.get(&b), FileStamp::from_path(&b).as_ref());
+    assert!(!stamps.contains_key(&sub));
+    assert!(!stamps.contains_key(&missing));
+}

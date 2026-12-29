@@ -320,6 +320,9 @@ pub(crate) fn run(
                                     stream = Some(new_stream);
                                 }
                                 Err(error) => {
+                                    if command.replaces_playback() {
+                                        pipeline.advance_generation();
+                                    }
                                     pipeline.emit_error(error);
                                     continue;
                                 }
@@ -347,6 +350,7 @@ pub(crate) fn run(
                                     stream = Some(new_stream);
                                 }
                                 Err(error) => {
+                                    pipeline.advance_generation();
                                     pipeline.emit_error(error);
                                     continue;
                                 }
