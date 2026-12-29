@@ -6,7 +6,7 @@
 [![Iced 0.14](docs/badge-ui.svg)](https://iced.rs/)
 [![Platform: Win | Linux | macOS](docs/badge-platform.svg)](#requirements)
 [![DB / WebView: Zero](docs/badge-deps.svg)](#architecture)
-[![Clef.exe: 7.98 MiB](docs/badge-clef-size.svg)](#download)
+[![Clef.exe: 8.01 MiB](docs/badge-clef-size.svg)](#download)
 [![Version v0.4.0](docs/badge-version.svg)](https://github.com/SarkLegend/clef/releases/tag/v0.4.0)
 
 Clef browses local folders straight from the filesystem, decodes audio on a dedicated Symphonia thread into a lock-free `ringbuf` SPSC buffer, and renders a dark native Iced interface with zero database, zero webview, zero JavaScript, and zero WebAssembly.
@@ -34,8 +34,8 @@ Clef browses local folders straight from the filesystem, decodes audio on a dedi
 
 | Asset | Size | Recommended For |
 | --- | ---: | --- |
-| [Clef.exe](https://github.com/SarkLegend/clef/releases/latest/download/Clef.exe) | 7.98 MiB | Most Windows PCs — default CPU `tiny-skia`, smallest binary (`v0.3.2`) |
-| [Clef-wgpu.exe](https://github.com/SarkLegend/clef/releases/latest/download/Clef-wgpu.exe) | 10.74 MiB | 1440p / 4K HiDPI — GPU `wgpu` with automatic `tiny-skia` fallback (`v0.3.2`) |
+| [Clef.exe](https://github.com/SarkLegend/clef/releases/latest/download/Clef.exe) | 8.01 MiB | Most Windows PCs — default CPU `tiny-skia`, smallest binary (`v0.4.0`) |
+| [Clef-wgpu.exe](https://github.com/SarkLegend/clef/releases/latest/download/Clef-wgpu.exe) | 10.77 MiB | 1440p / 4K HiDPI — GPU `wgpu` with automatic `tiny-skia` fallback (`v0.4.0`) |
 | [SHA256SUMS.txt](https://github.com/SarkLegend/clef/releases/latest/download/SHA256SUMS.txt) | 155 B | SHA-256 checksums for both binaries |
 
 Verify the download in PowerShell:
@@ -169,6 +169,7 @@ Clef compiles `[profile.release]` with `opt-level = "z"` (`lto = "fat"`, `codege
 | M15 (`v0.3.0`) | 8,323,584 B (7.94 MiB) | Opt-in `--features wgpu` (`11,210,240 B` / `10.69 MiB` with `tiny-skia` fallback) |
 | M16 (`v0.3.1`) | 8,325,632 B (7.94 MiB) | Live playlist search updates, clear filter button, jump to current track |
 | M17–M19 (`v0.3.2`) | 8,368,128 B (7.98 MiB) | Gapless ReplayGain boundary sync, `formats.rs`, Unicode filter & CI/release (`Clef-wgpu.exe`: `11,256,832 B` / `10.74 MiB`) |
+| M20–M27 (`v0.4.0`) | 8,399,360 B (8.01 MiB) | Column sorting, sidecar art cache, hover highlights, resilient rebuild & stamp reuse (`Clef-wgpu.exe`: `11,289,088 B` / `10.77 MiB`) |
 
 ---
 

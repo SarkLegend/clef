@@ -544,3 +544,6 @@ Tested release static-CRT `C:\slark\Clef.exe` against a 60 s silent `44.1 kHz` s
 
 - **2026-12-29 — v0.4.0 release prep.** Bumped `[workspace.package] version` to `0.4.0` in `Cargo.toml` (updating `Cargo.lock`), updated `docs/badge-version.svg`, and synced the `README.md` version link and test count (`226` passed, `1` ignored: `60` audio, `72` core, `94` UI) for committing M20–M27 and tagging `v0.4.0`.
   All four `rust-verify-loop` checks plus locked `player-ui --features wgpu` `check` and `clippy -D warnings` passed with zero warnings.
+
+- **2026-12-29 — v0.4.0 published.** Pushed `main` (`67b9095`) and tag `v0.4.0` as `SarkLegend`. GitHub Actions `Release` (`#52608265667`) and `CI` (`#52608265646`) both passed, publishing `Clef.exe` (`8,399,360 B`, SHA-256 `0af498b0126363583bf67d757df83e9b94c27957f3018e3f3f2a3ca1ee87722a`), `Clef-wgpu.exe` (`11,289,088 B`, SHA-256 `51c6ec595188bf02c7a819283b2ee94bb6ea9e28cc0336c5b4f28540c6a50e32`), and `SHA256SUMS.txt` (`155 B`).
+  Updated `docs/badge-clef-size.svg` and `README.md` sizes/version table. Local `C:\slark\Clef.exe` was not overwritten because PID 2792 is currently running; verified `v0.4.0` `Clef.exe` is ready in scratch or from GitHub Releases.
